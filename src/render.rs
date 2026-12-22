@@ -163,7 +163,11 @@ impl Layout {
         let right = x >= PAD + (f32::from(col) + 0.5) * self.width;
         Point {
             row: screen.top() + u64::from(row),
-            col: text::boundary(screen.line(row.into()), col.into(), right),
+            col: text::boundary(
+                screen.line(row.into()),
+                usize::from(col) + screen.pan_at(row.into()),
+                right,
+            ),
         }
     }
 
@@ -236,6 +240,8 @@ impl Layout {
                 continue;
             }
             let line = screen.line(row);
+            let pan = screen.pan_at(row);
+            let origin = grid.x - pan as f32 * self.width;
             // Paint backgrounds first: a later fill must never erase a glyph overhang.
             runs.clear();
             if !line.text.is_empty() {
@@ -250,7 +256,7 @@ impl Layout {
                         text = text.mix(paper, 0.5);
                     }
                     let span = Rect::new(
-                        grid.x + part.start as f32 * self.width,
+                        origin + part.start as f32 * self.width,
                         y,
                         (part.end - part.start) as f32 * self.width,
                         self.height,
@@ -265,10 +271,10 @@ impl Layout {
             }
             let absolute = screen.top() + row as u64;
             let mut mark = |span: text::Span, color: Color| {
-                let range = span.columns(absolute, self.size.cols.into());
+                let range = span.columns(absolute, usize::from(self.size.cols) + pan);
                 if !range.is_empty() {
                     let r = Rect::new(
-                        grid.x + range.start as f32 * self.width,
+                        origin + range.start as f32 * self.width,
                         y,
                         range.len() as f32 * self.width,
                         self.height,

@@ -7,7 +7,12 @@ use std::time::{Duration, Instant};
 use winc_pty::protocol::{Cursor, Modes, Size};
 use winc_pty::{Event, Line};
 
-use crate::render::THEME;
+use crate::{
+    connection::Connection,
+    pages::Pages,
+    render::THEME,
+    scrollback::{Archive, Boundary, Decoder, Record},
+};
 
 const SCROLLBACK: usize = 128;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
@@ -17,6 +22,8 @@ pub struct Screen {
     lines: Vec<Line>,
     history: (u64, u64),
     scrolled: Vec<Line>,
+    archive: Option<Archive>,
+    pan: usize,
     deadline: Option<Instant>,
     pub revision: u64,
     // Output changes invalidate search; only renumbering invalidates absolute selections.
@@ -30,8 +37,19 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg(test)]
     fn new(size: Size) -> Self {
-        let mut term = winc_pty::Terminal::new(size.cols.into(), size.rows.into(), SCROLLBACK);
+        Self::with_history(size, false)
+    }
+
+    fn with_history(size: Size, host: bool) -> Self {
+        // Only one authority for scrollback. In framed mode Winc keeps the
+        // live grid, but cannot add its own duplicate rows during RIS/reflow.
+        let mut term = winc_pty::Terminal::new(
+            size.cols.into(),
+            size.rows.into(),
+            if host { 0 } else { SCROLLBACK },
+        );
         term.set_theme(Some(THEME));
         term.resize(size); // Also supplies the pixel dimensions for window queries.
         let mut screen = Self {
@@ -39,6 +57,8 @@ impl Screen {
             lines: Vec::new(),
             history: (0, 0),
             scrolled: Vec::new(),
+            archive: host.then(Archive::default),
+            pan: 0,
             deadline: None,
             revision: 0,
             content_revision: 0,
@@ -58,6 +78,7 @@ impl Screen {
             self.term.cols() != size.cols as usize || self.term.rows() != size.rows as usize;
         self.term.resize(size);
         if reflow {
+            self.pan = 0;
             // The painter needs the new row count even during synchronized output.
             self.publish();
         } else {
@@ -67,7 +88,10 @@ impl Screen {
 
     pub fn line(&self, row: usize) -> &Line {
         if row < self.offset {
-            &self.scrolled[row]
+            match &self.archive {
+                Some(a) => a.line(self.top() + row as u64),
+                None => &self.scrolled[row],
+            }
         } else {
             &self.lines[row - self.offset]
         }
@@ -87,12 +111,85 @@ impl Screen {
         start..end + self.lines.len() as u64
     }
 
+    // Search and copy only cover a contiguous loaded range. Never silently
+    // concatenate the two sides of an unloaded page.
+    pub fn loaded(&self) -> std::ops::Range<u64> {
+        let range = self.range();
+        if let Some(a) = &self.archive
+            && !self.modes.has(Modes::ALT_SCREEN)
+        {
+            return a.loaded(self.top(), range.end);
+        }
+        range
+    }
+
+    fn visible_history(&self) -> std::ops::Range<u64> {
+        self.top()..self.top() + self.offset.min(self.lines.len()) as u64
+    }
+
+    pub fn pan_at(&self, row: usize) -> usize {
+        if row < self.offset { self.pan } else { 0 }
+    }
+
+    pub fn pan_by(&mut self, delta: i32) {
+        if self.archive.is_none() || self.offset == 0 {
+            return;
+        }
+        let width = (0..self.offset.min(self.lines.len()))
+            .map(|row| {
+                winc_pty::width::cells(&self.line(row).text)
+                    .map(|(_, n)| n)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let limit = width.saturating_sub(self.term.cols());
+        let next = self.pan.saturating_add_signed(delta as isize).min(limit);
+        if self.pan != next {
+            self.pan = next;
+            self.revision += 1;
+        }
+    }
+
+    pub fn reveal_column(&mut self, row: u64, col: usize) {
+        if row < self.history.1 && (col < self.pan || col >= self.pan + self.term.cols()) {
+            self.pan_by(col.saturating_sub(self.term.cols() / 2) as i32 - self.pan as i32);
+        }
+    }
+
+    pub fn history_status(&self) -> Option<&'static str> {
+        let a = self.archive.as_ref()?;
+        if self.modes.has(Modes::ALT_SCREEN) {
+            return None;
+        }
+        if a.failed && self.offset != 0 {
+            return Some("历史暂不可用 · 滚动重试");
+        }
+        if a.lost {
+            return Some("历史已截断 · 已定位到最早保留行");
+        }
+        if self.offset == 0 {
+            return None;
+        }
+        if a.missing(self.visible_history()).is_some() {
+            return Some("正在读取历史…");
+        }
+        if self.top() == a.mark.first && (a.mark.first > 0 || a.mark.generation > 0) {
+            return Some("更早的历史已被回收");
+        }
+        None
+    }
+
     pub fn visit(&self, rows: std::ops::Range<u64>, mut visit: impl FnMut(u64, &Line)) {
-        let available = self.range();
+        let available = self.loaded();
         let start = rows.start.max(available.start);
         let end = rows.end.min(available.end);
         let live = self.history.1;
-        if start < end.min(live) && !self.term.renumbered() {
+        if let Some(a) = &self.archive {
+            for row in start..end.min(live) {
+                visit(row, a.line(row));
+            }
+        } else if start < end.min(live) && !self.term.renumbered() {
             let (actual, lines) = self.term.history(start, end.min(live));
             for (row, line) in (actual..).zip(&lines) {
                 visit(row, line);
@@ -105,10 +202,20 @@ impl Screen {
 
     pub fn scroll(&mut self, delta: i32) {
         let old = self.offset;
+        if let Some(a) = &mut self.archive
+            && (a.failed || a.lost)
+        {
+            a.failed = false;
+            a.lost = false;
+            self.revision += 1;
+        }
         let top = self.top().saturating_add_signed(-i64::from(delta));
         self.viewport(self.history, top, false);
         if self.offset != old {
             self.revision = self.revision.wrapping_add(1);
+            if self.archive.is_some() {
+                self.content_revision += 1;
+            }
         }
     }
 
@@ -116,8 +223,8 @@ impl Screen {
         self.scroll(-(self.offset as i32));
     }
 
-    // Winc owns scrollback. Only request the visible part, and keep its absolute
-    // position while new output scrolls the live screen underneath it.
+    // Offset changes as output arrives; an already scrolled viewport stays
+    // anchored to its absolute first row until the host evicts it.
     fn viewport(&mut self, history: (u64, u64), top: u64, reset: bool) {
         let (first, end) = history;
         let top = if self.modes.has(Modes::ALT_SCREEN) {
@@ -127,6 +234,19 @@ impl Screen {
         };
         let offset = (end - top) as usize;
         let count = offset.min(self.lines.len());
+        if count == 0 {
+            self.pan = 0;
+        }
+        if self.archive.is_some() {
+            // Host row IDs survive resize. Only old rows can be wider than
+            // the current grid; don't pan newly arriving live rows with them.
+            self.offset = offset;
+            self.history = history;
+            if self.pan != 0 {
+                self.pan_by(0);
+            }
+            return;
+        }
         if count == 0 {
             self.scrolled.clear();
         } else if reset || self.top() != top || self.scrolled.len() != count {
@@ -142,6 +262,33 @@ impl Screen {
         self.history = history;
     }
 
+    fn commit(&mut self, mark: Boundary) {
+        let old = self.top();
+        let a = self.archive.as_mut().unwrap();
+        let reset = a.mark.generation != mark.generation;
+        if reset || (self.offset != 0 && old < mark.first) {
+            self.epoch += 1;
+            a.lost = self.offset != 0;
+        }
+        a.advance(mark);
+        let history = (mark.first, mark.next);
+        if self.history != history || reset {
+            self.viewport(
+                history,
+                if self.offset == 0 { mark.next } else { old },
+                reset,
+            );
+            self.revision += 1;
+            self.content_revision += 1;
+        }
+        if !self.term.syncing() {
+            self.publish();
+        } else {
+            self.deadline
+                .get_or_insert_with(|| Instant::now() + SYNC_TIMEOUT);
+        }
+    }
+
     fn publish(&mut self) {
         self.deadline = None;
         let Some(frame) = self.term.take_frame() else {
@@ -150,11 +297,12 @@ impl Screen {
         if frame.full || self.modes.has(Modes::ALT_SCREEN) != frame.modes.has(Modes::ALT_SCREEN) {
             self.epoch = self.epoch.wrapping_add(1);
         }
-        if frame.full
-            || !frame.lines.is_empty()
-            || self.history != frame.history
-            || frame.scroll != 0
-        {
+        let history = if self.archive.is_some() {
+            self.history
+        } else {
+            frame.history
+        };
+        if frame.full || !frame.lines.is_empty() || self.history != history || frame.scroll != 0 {
             self.content_revision = self.content_revision.wrapping_add(1);
         }
         // Even a height-only resize can replace all rows without setting full.
@@ -167,11 +315,11 @@ impl Screen {
         self.modes = frame.modes;
         self.keyboard = frame.keyboard;
         let top = if self.offset == 0 {
-            frame.history.1
+            history.1
         } else {
             self.top()
         };
-        self.viewport(frame.history, top, frame.full);
+        self.viewport(history, top, frame.full);
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -198,10 +346,14 @@ pub struct Terminal {
     pub stream: Arc<File>,
     output: mpsc::Receiver<(Buffer, usize)>,
     recycle: mpsc::SyncSender<Buffer>,
+    remote: Option<(Decoder, Pages)>,
 }
 
 impl Terminal {
-    pub fn open(file: File, size: Size, waker: Waker) -> io::Result<Self> {
+    pub fn open(file: File, size: Size, waker: Waker, host: &Arc<Connection>) -> io::Result<Self> {
+        let remote = host
+            .has_scrollback()
+            .then(|| (Decoder::default(), Pages::new(host.clone(), waker.clone())));
         let stream = Arc::new(file);
         let reader = stream.clone();
         let (recycle, free) = mpsc::sync_channel::<Buffer>(BUFFERS);
@@ -225,7 +377,8 @@ impl Terminal {
                 waker.wake();
             })?;
         Ok(Self {
-            screen: Screen::new(size),
+            screen: Screen::with_history(size, remote.is_some()),
+            remote,
             stream,
             output,
             recycle,
@@ -238,7 +391,14 @@ impl Terminal {
         for _ in 0..BUFFERS {
             match self.output.try_recv() {
                 Ok((buf, n)) => {
-                    screen.term.feed(&buf[..n]);
+                    if let Some((decoder, _)) = &mut self.remote {
+                        decoder.feed(&buf[..n], |record| match record {
+                            Record::Bytes(data) => screen.term.feed(data),
+                            Record::Commit(mark) => screen.commit(mark),
+                        })?;
+                    } else {
+                        screen.term.feed(&buf[..n]);
+                    }
                     let _ = self.recycle.send(buf);
                     received = true;
                 }
@@ -261,7 +421,30 @@ impl Terminal {
             if !responses.is_empty() && !screen.closed {
                 pipe::write_all(&self.stream, &responses, 1000)?;
             }
-        } else if screen.deadline.is_none() {
+        }
+        if let Some((_, pages)) = &mut self.remote {
+            let visible = screen.visible_history();
+            let archive = screen.archive.as_mut().unwrap();
+            if let Some(result) = pages.poll() {
+                archive.accept(result, visible.clone());
+                screen.content_revision += 1;
+                screen.revision += 1;
+            }
+            if let Some((before, rows)) = archive.request(visible) {
+                let mark = archive.mark;
+                if pages.request(mark.generation, before, rows).is_ok() {
+                    archive.pending = Some((mark.generation, before, mark.sequence));
+                } else {
+                    archive.failed = true;
+                    screen.revision += 1;
+                }
+            }
+            // Do not expose partially received snapshots just because the pipe
+            // split a large payload. Only a marker (or sync timeout) publishes.
+            if screen.deadline.is_none() || !screen.term.syncing() {
+                return Ok(None);
+            }
+        } else if !received && screen.deadline.is_none() {
             return Ok(None);
         }
         Ok(screen.flush(Instant::now()))
@@ -353,6 +536,114 @@ mod tests {
         ctx.input.push_shortcut(Shortcut::command('c'));
         ctx.frame(&mut target, &mut client);
         assert_eq!(client.sent, "你\x03".as_bytes());
+    }
+
+    #[test]
+    fn host_cutoff_connects_old_lines_to_the_grid_once_and_keeps_reader_anchored() {
+        use crate::{
+            pages::Page,
+            text::{self, Point, Span},
+        };
+        let mut screen = Screen::with_history(size(3), true);
+        let mark = Boundary {
+            sequence: 10,
+            generation: 0,
+            first: 0,
+            next: 500,
+        };
+        screen.term.feed(b"507\r\n508\r\n509");
+        screen.commit(mark);
+        let a = screen.archive.as_ref().unwrap();
+        assert_eq!(a.request(screen.visible_history()), None);
+        screen.scroll(2);
+        let visible = screen.visible_history();
+        let a = screen.archive.as_mut().unwrap();
+        assert_eq!(a.request(visible.clone()), Some((500, 128)));
+        a.pending = Some((0, 500, 10));
+        // While the page is in flight, another row scrolls into history.
+        screen.term.feed(b"\r\n510");
+        screen.commit(Boundary {
+            sequence: 11,
+            next: 501,
+            ..mark
+        });
+        assert_eq!(screen.top(), 498);
+        let visible = screen.visible_history();
+        let a = screen.archive.as_mut().unwrap();
+        a.accept(
+            Ok(Page {
+                generation: 0,
+                sequence: 11,
+                oldest_line_id: 0,
+                next_line_id: 501,
+                lines: vec![
+                    (
+                        498,
+                        Line {
+                            text: "505".into(),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        499,
+                        Line {
+                            text: "506".into(),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            }),
+            visible.clone(),
+        );
+        assert_eq!(a.request(visible.clone()), Some((501, 128)));
+        a.pending = Some((0, 501, 11));
+        a.accept(
+            Ok(Page {
+                generation: 0,
+                sequence: 11,
+                oldest_line_id: 0,
+                next_line_id: 501,
+                lines: vec![(
+                    500,
+                    Line {
+                        text: "507".into(),
+                        ..Default::default()
+                    },
+                )],
+            }),
+            visible,
+        );
+        assert_eq!(screen.line(0).text, "505");
+        assert_eq!(screen.line(2).text, "507");
+        let copy = text::selected(
+            &screen,
+            Span::between(Point { row: 498, col: 0 }, Point { row: 503, col: 3 }),
+        );
+        assert_eq!(copy, "505\r\n506\r\n507\r\n508\r\n509\r\n510");
+        assert_eq!(text::find(&screen, "507")[0].start.row, 500);
+        screen.resize(size(4));
+        assert_eq!(screen.line(0).text, "505");
+        screen.commit(Boundary {
+            sequence: 12,
+            first: 500,
+            next: 501,
+            ..mark
+        });
+        assert_eq!(screen.top(), 500);
+        assert!(screen.history_status().is_some());
+        assert_eq!(screen.line(0).text, "507");
+        screen.bottom();
+        assert_eq!(screen.offset, 0);
+        screen.term.feed(b"\x1b[?1049h\x1b[Halt");
+        screen.commit(Boundary {
+            sequence: 13,
+            first: 500,
+            next: 501,
+            ..mark
+        });
+        screen.scroll(3);
+        assert_eq!(screen.offset, 0);
+        assert!(text::find(&screen, "507").is_empty());
     }
 
     #[test]

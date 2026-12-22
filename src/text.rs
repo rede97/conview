@@ -162,7 +162,11 @@ fn copy_row(out: &mut String, span: Span, row: u64, line: &Line) {
 
 pub fn selected(screen: &Screen, span: Span) -> String {
     let mut out = String::new();
-    if span.start == span.end {
+    let loaded = screen.loaded();
+    if span.start == span.end
+        || !loaded.contains(&span.start.row)
+        || !loaded.contains(&span.end.row)
+    {
         return out;
     }
     screen.visit(span.start.row..span.end.row + 1, |row, line| {

@@ -66,6 +66,7 @@ impl Find {
                 .max(screen.range().start);
             screen.scroll((i128::from(top) - i128::from(target)) as i32);
         }
+        screen.reveal_column(hit.start.row, hit.start.col);
     }
 
     // Overlay rather than a layout row: opening Find must not resize a remote TUI.
@@ -104,7 +105,7 @@ impl Find {
                         .small()
                         .w_fill()
                         .icon(IconName::Search)
-                        .placeholder("查找终端内容")
+                        .placeholder("查找已加载的内容")
                         .response();
                     let focus = std::mem::take(&mut self.focus);
                     if focus {

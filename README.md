@@ -30,11 +30,10 @@ cd conview
 cargo build --release --locked
 ```
 
-产物为 `target\release\conview.exe`。已有匹配宿主时将其放到同一目录即可。自行构建宿主需要 [openconsole-rs 的 MSVC、SDK 和 NuGet 构建环境](https://github.com/rede97/openconsole-rs#构建)。以下命令从 ConView 根目录运行，检出与 `Cargo.toml` 中的协议库一致的版本：
+产物为 `target\release\conview.exe`。已有匹配宿主时将其放到同一目录即可。自行构建宿主需要 [openconsole-rs 的 MSVC、SDK 和 NuGet 构建环境](https://github.com/rede97/openconsole-rs#构建)。以下命令从 ConView 根目录运行；统一回滚需要带 `scrollback:1` 协商支持的新版宿主，早期宿主仍可使用本地回滚。
 
 ```cmd
 git clone https://github.com/rede97/openconsole-rs.git ..\openconsole-rs
-git -C ..\openconsole-rs switch --detach 666fd2b46948e9cd70de12c3553a5569bc91df09
 git -C ..\openconsole-rs submodule update --init --checkout -- terminal
 cargo build --release --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-host
 copy /Y ..\openconsole-rs\target\release\OpenConsole.exe target\release\
@@ -55,7 +54,9 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 
 - `start` 创建独立宿主，`attach` 连接已有宿主。每个窗口只接入一个会话。`--namespace` 默认为 `default`，仅用于分组，不是访问凭据。直接创建的会话不会自动注册给 ReConsole 服务。
 - 默认信任同用户、同登录会话、同完整性级别的本机进程。可选 `--key-file` 使用当前用户的 Windows DPAPI 凭据；创建时指定可信目录中尚不存在的文件，重连时使用原文件。不要提交凭据或通过命令行传明文密钥。能够读取密钥的同用户程序也可能解密它。**终端输入等同于以会话用户身份执行命令。** 不提供远程监听。
-- `--history` 仅在启动时设置宿主的内存历史预算，默认关闭。当前重连恢复主备屏与实时输出，不自动回填宿主历史。搜索、选择和回看只覆盖当前屏幕与本次连接的最多 128 行本地回滚，备用屏不展示主屏回滚。
+- `--history` 在启动时设置宿主内存预算，默认关闭。新版宿主开启历史后，重连先显示当前屏幕，不等待历史下载。向上滚动或拖动滚动条才按需请求更早的主屏行，包括窗口关闭期间的输出。回看时新输出不会把你拉回底部；被宿主淘汰的历史会提示截断。备用屏不混入主屏回滚。
+- 每页最多 128 行，窗口缓存最近浏览位置附近的最多 512 行，正文软预算 1 MiB（优先保留可见行）。查找、全选和复制只访问当前连续加载的内容，不会自动下载整份历史。滚出行以纯文本保留，不重放旧 VT；软换行在复制时拼接。历史按记录时的物理行显示，窗口变窄时用 `Shift+←` / `Shift+→` 横移查看旧行。
+- 旧版宿主或 `--history 0` 使用本次连接最多 128 行的本地回滚，关窗后不保留。
 - 使用 VS Code Dark+ 配色。`--font` 按顺序指定已安装字体族，缺字时回退。默认使用 Consolas、JetBrainsMono NF、Microsoft YaHei，不捆绑字体。`--font-size` 为 8–36 逻辑像素，默认 16。窗口大小决定应用的字符网格。
 
 | 操作 | 鼠标或快捷键 |

@@ -8,7 +8,9 @@ mod connection;
 mod controls;
 mod find;
 mod input;
+mod pages;
 mod render;
+mod scrollback;
 mod terminal;
 mod text;
 
@@ -19,6 +21,7 @@ use render::Layout;
 use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
 use std::process::ExitCode;
+use std::sync::Arc;
 use terminal::Terminal;
 use winc_pty::{input as vt, protocol::Modes};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -31,7 +34,8 @@ struct View {
 
 struct Session {
     title: String,
-    host: Connection,
+    history_status: Option<&'static str>,
+    host: Arc<Connection>,
     terminal: Terminal,
     layout: Layout,
     focused: bool,
@@ -49,8 +53,9 @@ impl View {
             let (host, file) = options.connect(size.cols, size.rows)?;
             self.active = Some(Session {
                 title: format!("{} / {}", options.namespace, options.name),
+                history_status: None,
+                terminal: Terminal::open(file, size, ui.waker(), &host)?,
                 host,
-                terminal: Terminal::open(file, size, ui.waker())?,
                 layout,
                 focused: ui.window_focused(),
                 controls: controls::Controls::default(),
@@ -68,10 +73,6 @@ impl View {
             return Ok(());
         }
         if changed {
-            ui.set_title(format_args!(
-                "{}    ·    {} × {}    —    ConView",
-                s.title, size.cols, size.rows
-            ));
             let old = s.layout.size;
             if old.cols != size.cols || old.rows != size.rows {
                 s.host.resize(size.cols, size.rows)?;
@@ -104,6 +105,16 @@ impl View {
         if s.controls.update(ui, &area, layout, screen, &mut s.input) {
             ui.close_window();
             return Ok(());
+        }
+        let status = screen.history_status();
+        if changed || s.history_status != status {
+            s.history_status = status;
+            let suffix = status.unwrap_or_default();
+            let separator = if status.is_some() { "    ·    " } else { "" };
+            ui.set_title(format_args!(
+                "{}    ·    {} × {}{separator}{suffix}    —    ConView",
+                s.title, size.cols, size.rows
+            ));
         }
         if screen.revision != revision {
             ui.request_repaint();

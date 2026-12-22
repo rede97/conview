@@ -1,5 +1,5 @@
 use openconsole_protocol::{Secret, client, credential, pipe};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -40,6 +41,26 @@ pub(crate) struct Connection {
     name: String,
     key: Option<Secret>,
     pid: u32,
+    session_id: Option<String>,
+}
+
+fn scrollback_id(info: &mut Value) -> io::Result<Option<String>> {
+    let Some(capability) = info.get_mut("scrollback") else {
+        return Ok(None);
+    };
+    // A malformed negotiation cannot safely fall back to unframed VT.
+    let malformed = || io::Error::new(ErrorKind::InvalidData, "invalid scrollback negotiation");
+    if capability["version"].as_u64() != Some(1) {
+        return Err(malformed());
+    }
+    match capability.get_mut("session_id").map(Value::take) {
+        Some(Value::String(id))
+            if id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Ok(Some(id))
+        }
+        _ => Err(malformed()),
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -154,37 +175,22 @@ impl Options {
             .transpose()
     }
 
-    pub fn connect(&self, cols: u16, rows: u16) -> io::Result<(Connection, File)> {
+    pub fn connect(&self, cols: u16, rows: u16) -> io::Result<(Arc<Connection>, File)> {
         let scope = pipe::Namespace::current(&self.namespace)?;
-        let (pid, key, vt) = if self.program.is_empty() {
-            let key = self.load_key(&scope)?;
-            let session = scope.session(&self.name, key.as_ref())?;
-            let (pid, vt) = client::attach(session, json!({"cols": cols, "rows": rows}))?;
-            (pid, key, vt)
-        } else {
-            scope.session(&self.name, None)?;
-            if !(2..=500).contains(&cols) || !(2..=300).contains(&rows) {
-                return Err(invalid("invalid initial terminal dimensions"));
-            }
-            let mut child = self.launch(cols, rows)?;
-            match self.attach_new(&scope, &mut child, cols, rows) {
-                Ok((key, vt)) => (child.id(), key, vt),
-                Err(error) => {
-                    // Roll back only our own launch, never a host found by name.
-                    if child.kill().is_ok() {
-                        let _ = child.wait();
-                    }
-                    return Err(error);
-                }
-            }
-        };
-        let connection = Connection {
-            scope,
-            name: self.name.clone(),
-            key,
-            pid,
-        };
-        Ok((connection, vt))
+        if self.program.is_empty() {
+            return self.attach(scope, None, cols, rows);
+        }
+        scope.session(&self.name, None)?;
+        if !(2..=500).contains(&cols) || !(2..=300).contains(&rows) {
+            return Err(invalid("invalid initial terminal dimensions"));
+        }
+        let mut child = self.launch(cols, rows)?;
+        let result = self.attach(scope, Some(&mut child), cols, rows);
+        // Roll back only our own launch, never a host found by name.
+        if result.is_err() && child.kill().is_ok() {
+            let _ = child.wait();
+        }
+        result
     }
 
     fn launch(&self, cols: u16, rows: u16) -> io::Result<Child> {
@@ -213,33 +219,36 @@ impl Options {
             .spawn()
     }
 
-    fn attach_new(
+    fn attach(
         &self,
-        scope: &pipe::Namespace,
-        child: &mut Child,
+        scope: pipe::Namespace,
+        mut child: Option<&mut Child>,
         cols: u16,
         rows: u16,
-    ) -> io::Result<(Option<Secret>, File)> {
+    ) -> io::Result<(Arc<Connection>, File)> {
         let deadline = Instant::now() + client::TIMEOUT;
-        let pid = Some(child.id());
+        let expected = child.as_ref().map(|child| child.id());
         let mut key = None;
         loop {
-            if let Some(status) = child.try_wait()? {
-                return Err(io::Error::other(format!("OpenConsole exited: {status}")));
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(ErrorKind::TimedOut, "OpenConsole not ready"));
+            if let Some(child) = child.as_deref_mut() {
+                if let Some(status) = child.try_wait()? {
+                    return Err(io::Error::other(format!("OpenConsole exited: {status}")));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "OpenConsole not ready"));
+                }
             }
             if self.key_file.is_some() && key.is_none() {
                 // Until startup commits, the file is exclusive and delete-pending.
-                match self.load_key(scope) {
+                match self.load_key(&scope) {
                     Ok(secret) => key = secret,
                     Err(e)
-                        if e.kind() == ErrorKind::NotFound
-                            || matches!(
-                                e.raw_os_error().map(|v| v as u32),
-                                Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
-                            ) =>
+                        if child.is_some()
+                            && (e.kind() == ErrorKind::NotFound
+                                || matches!(
+                                    e.raw_os_error().map(|v| v as u32),
+                                    Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                                )) =>
                     {
                         thread::sleep(Duration::from_millis(20));
                         continue;
@@ -247,21 +256,31 @@ impl Options {
                     Err(e) => return Err(e),
                 }
             }
-            // Attach itself checks readiness. Pin both channels before authenticating
-            // so a duplicate name cannot redirect the new view to an existing host.
+            // Pin a new session to our child before authenticating. For an existing
+            // session the SDK verifies the returned PID against the control pipe.
             let session = scope.session(&self.name, key.as_ref())?;
-            let params = json!({"cols": cols, "rows": rows});
-            match client::request(session, "session.attach", params, pid, deadline) {
-                Ok(_) => {
-                    let vt = pipe::open_overlapped(session, "vt", pid)?;
-                    return Ok((key, vt));
+            let params = json!({"cols": cols, "rows": rows, "scrollback": 1});
+            match client::request(session, "session.attach", params, expected, deadline) {
+                Ok(mut info) => {
+                    let pid = info["pid"].as_u64().expect("verified host PID") as u32;
+                    let session_id = scrollback_id(&mut info)?;
+                    let vt = pipe::open_overlapped(session, "vt", Some(pid))?;
+                    let connection = Connection {
+                        scope,
+                        name: self.name.clone(),
+                        key,
+                        pid,
+                        session_id,
+                    };
+                    return Ok((Arc::new(connection), vt));
                 }
                 Err(e)
-                    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock)
-                        || matches!(
-                            e.raw_os_error().map(|v| v as u32),
-                            Some(ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT)
-                        ) =>
+                    if child.is_some()
+                        && (matches!(e.kind(), ErrorKind::NotFound | ErrorKind::WouldBlock)
+                            || matches!(
+                                e.raw_os_error().map(|v| v as u32),
+                                Some(ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT)
+                            )) =>
                 {
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -272,6 +291,33 @@ impl Options {
 }
 
 impl Connection {
+    pub fn has_scrollback(&self) -> bool {
+        self.session_id.is_some()
+    }
+
+    pub fn open_history(
+        &self,
+        generation: u64,
+        before: u64,
+        rows: usize,
+        deadline: Instant,
+    ) -> io::Result<(File, &str)> {
+        let id = self.session_id.as_deref().ok_or(ErrorKind::Unsupported)?;
+        let session = self.scope.session(&self.name, self.key.as_ref())?;
+        let pid = Some(self.pid);
+        client::request(
+            session,
+            "session.history",
+            json!({
+                "format": "lines", "session_id": id, "generation": generation,
+                "before": before, "rows": rows,
+            }),
+            pid,
+            deadline,
+        )?;
+        Ok((pipe::open_overlapped(session, "hist", pid)?, id))
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
         client::request(
             self.scope.session(&self.name, self.key.as_ref())?,
@@ -281,5 +327,27 @@ impl Connection {
             Instant::now() + client::TIMEOUT,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_absent_scrollback_selects_raw_vt() {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        assert_eq!(scrollback_id(&mut json!({})).unwrap(), None);
+        let mut info = json!({"scrollback": {"version": 1, "session_id": ID}});
+        assert_eq!(scrollback_id(&mut info).unwrap().as_deref(), Some(ID));
+        for bad in [
+            Value::Null,
+            json!({"version": 2, "session_id": ID}),
+            json!({"version": 1, "session_id": ID.to_uppercase()}),
+            json!({"version": 1, "session_id": "abc"}),
+            json!({"version": 1}),
+        ] {
+            assert!(scrollback_id(&mut json!({"scrollback": bad})).is_err());
+        }
     }
 }

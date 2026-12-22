@@ -211,13 +211,19 @@ impl Controls {
                 let (c, r) = layout.hit(x, y);
                 let row = screen.top() + u64::from(r);
                 let span = if area.double_clicked() {
-                    text::word(screen.line(usize::from(r)), Point { row, col: c.into() })
+                    text::word(
+                        screen.line(usize::from(r)),
+                        Point {
+                            row,
+                            col: usize::from(c) + screen.pan_at(r.into()),
+                        },
+                    )
                 } else {
                     Span {
                         start: Point { row, col: 0 },
                         end: Point {
                             row,
-                            col: layout.size.cols.into(),
+                            col: usize::MAX,
                         },
                     }
                 };
@@ -304,9 +310,10 @@ impl Controls {
         out: &mut Vec<u8>,
     ) -> bool {
         if self.epoch != screen.epoch
-            || self
-                .selection
-                .is_some_and(|s| !screen.range().contains(&s.start.row))
+            || self.selection.is_some_and(|s| {
+                let loaded = screen.loaded();
+                !loaded.contains(&s.start.row) || !loaded.contains(&s.end.row)
+            })
         {
             self.epoch = screen.epoch;
             self.select(screen, None);
@@ -352,7 +359,10 @@ impl Controls {
                 screen.revision += 1;
             }
             Some(Action::All) => {
-                let range = screen.range();
+                let range = screen.loaded();
+                if range.is_empty() {
+                    return false;
+                }
                 self.select(
                     screen,
                     Some(Span {
@@ -362,7 +372,7 @@ impl Controls {
                         },
                         end: Point {
                             row: range.end - 1,
-                            col: layout.size.cols.into(),
+                            col: usize::MAX,
                         },
                     }),
                 );
@@ -384,6 +394,15 @@ impl Controls {
             None => {
                 if ui.input().shift && !ui.input().command && !mode.has(Modes::ALT_SCREEN) {
                     let page = i32::from(rows) - 1;
+                    if screen.offset != 0 {
+                        let step = (i32::from(layout.size.cols) / 2).max(1);
+                        if ui.take_key(Key::Left) {
+                            screen.pan_by(-step);
+                        }
+                        if ui.take_key(Key::Right) {
+                            screen.pan_by(step);
+                        }
+                    }
                     for (key, delta) in [
                         (Key::PageUp, page),
                         (Key::PageDown, -page),
