@@ -15,6 +15,10 @@ use winc_pty::protocol::{
 };
 use winc_pty::width::cells;
 
+// Historical lines are never fed back into Winc. Its local Attrs format
+// leaves bit 10 free, separate from FILLER, WIDE, SPACER and underline bits.
+pub const OVERLINE: u16 = 1 << 10;
+
 const PAD: f32 = 10.;
 const fn rgb(hex: u32) -> [u8; 3] {
     [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
@@ -209,6 +213,7 @@ impl Layout {
         rect: Rect,
         screen: &Screen,
         focused: bool,
+        blink_hidden: bool,
         controls: &Controls,
     ) {
         let (mut fg, mut bg) = (ink(THEME.fg), ink(THEME.bg));
@@ -264,7 +269,7 @@ impl Layout {
                     if paper != bg {
                         frame.rect_clipped(span, 0., paper, clip);
                     }
-                    if !attrs.has(Attrs::HIDDEN) {
+                    if !attrs.has(Attrs::HIDDEN) && !(blink_hidden && attrs.has(Attrs::BLINK)) {
                         runs.push((part, span, text));
                     }
                 }
@@ -333,6 +338,9 @@ impl Layout {
                         underline,
                         clip,
                     );
+                }
+                if attrs.has(OVERLINE) {
+                    frame.rect_clipped(Rect::new(span.x, y, span.w, 1.), 0., *text, clip);
                 }
                 if attrs.has(Attrs::STRIKE) {
                     frame.rect_clipped(

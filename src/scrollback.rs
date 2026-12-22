@@ -94,6 +94,10 @@ impl Decoder {
     }
 }
 
+fn line_cost(line: &Line) -> usize {
+    line.text.capacity() + line.runs.capacity() * size_of::<winc_pty::protocol::Run>()
+}
+
 #[derive(Default)]
 pub struct Archive {
     pub mark: Boundary,
@@ -118,7 +122,7 @@ impl Archive {
                 .first_key_value()
                 .is_some_and(|(&id, _)| id < mark.first)
             {
-                self.bytes -= self.rows.pop_first().unwrap().1.text.len();
+                self.bytes -= line_cost(&self.rows.pop_first().unwrap().1);
             }
         }
         self.mark = mark;
@@ -184,7 +188,7 @@ impl Archive {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(slot) = self.rows.entry(id) {
-                self.bytes += line.text.len();
+                self.bytes += line_cost(&line);
                 slot.insert(line);
             }
         }
@@ -203,7 +207,7 @@ impl Archive {
             } else {
                 self.rows.pop_last()
             };
-            self.bytes -= removed.unwrap().1.text.len();
+            self.bytes -= line_cost(&removed.unwrap().1);
         }
     }
 }

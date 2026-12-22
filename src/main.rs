@@ -39,6 +39,7 @@ struct Session {
     terminal: Terminal,
     layout: Layout,
     focused: bool,
+    blink_hidden: bool,
     controls: controls::Controls,
     input: Vec<u8>,
 }
@@ -58,6 +59,7 @@ impl View {
                 host,
                 layout,
                 focused: ui.window_focused(),
+                blink_hidden: false,
                 controls: controls::Controls::default(),
                 input: Vec::new(),
             });
@@ -89,6 +91,26 @@ impl View {
             s.terminal.screen.revision += 1;
         }
         let screen = &mut s.terminal.screen;
+        // Idle windows without visible blinking text need no timer.
+        let blink = focused
+            && (0..usize::from(size.rows)).any(|row| {
+                screen
+                    .line(row)
+                    .runs
+                    .iter()
+                    .any(|run| run.style.attrs.has(winc_pty::protocol::Attrs::BLINK))
+            });
+        let hidden = if blink {
+            let ms = ui.elapsed().as_millis() as u64;
+            ui.request_repaint_after(std::time::Duration::from_millis(500 - ms % 500));
+            ms % 1000 >= 500
+        } else {
+            false
+        };
+        if s.blink_hidden != hidden {
+            s.blink_hidden = hidden;
+            screen.revision += 1;
+        }
         let revision = screen.revision;
         let area = ui
             .custom_area(0, Sizing::FILL, Sizing::FILL)
@@ -153,8 +175,14 @@ impl App for View {
 
     fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
         if let Some(s) = &self.active {
-            s.layout
-                .paint(frame, rect, &s.terminal.screen, s.focused, &s.controls);
+            s.layout.paint(
+                frame,
+                rect,
+                &s.terminal.screen,
+                s.focused,
+                s.blink_hidden,
+                &s.controls,
+            );
         }
     }
 }

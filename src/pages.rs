@@ -5,7 +5,8 @@ use serde_json::Value;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
-use winc_pty::Line;
+use winc_pty::protocol::{Attrs, Color, Line, Run, Style, Underline};
+use winc_pty::width::cells;
 
 const MAX_PAGE: usize = 4 * 1024 * 1024;
 
@@ -139,6 +140,84 @@ fn receive(
     }
 }
 
+fn color(value: &Value) -> io::Result<Color> {
+    match value.as_i64() {
+        Some(-1) => Ok(Color::Default),
+        Some(n @ 0..=255) => Ok(Color::Indexed(n as u8)),
+        Some(n @ 0x1000000..=0x1ffffff) => Ok(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)),
+        _ => Err(malformed()),
+    }
+}
+
+// Offsets on the wire reference the decoded text. Convert them in one pass
+// using Winc's own Unicode widths (including VS16, ZWJ and combining marks).
+fn decode_runs(text: &str, value: Option<&Value>) -> io::Result<Vec<Run>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let runs = value
+        .as_array()
+        .filter(|v| v.len() <= text.len().min(u16::MAX as usize))
+        .ok_or_else(malformed)?;
+    let prefix = runs.first().is_some_and(|run| run[0].as_u64() != Some(0));
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len() + usize::from(prefix));
+    let mut chars = cells(text);
+    let mut byte = 0;
+    let mut col = 0u16;
+    for (i, run) in runs.iter().enumerate() {
+        let [offset, flags, fg, bg, underline] = run.as_array().ok_or_else(malformed)?.as_slice()
+        else {
+            return Err(malformed());
+        };
+        let offset = offset
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(malformed)?;
+        if offset >= text.len() || !text.is_char_boundary(offset) || (i > 0 && offset <= byte) {
+            return Err(malformed());
+        }
+        while byte < offset {
+            let (ch, w) = chars.next().ok_or_else(malformed)?;
+            byte += ch.len_utf8();
+            col = col.checked_add(w as u16).ok_or_else(malformed)?;
+        }
+        let flags = flags
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(malformed)?;
+        let mut attrs = Attrs(flags & 0x7f);
+        attrs.set(crate::render::OVERLINE, flags & 0x80 != 0);
+        attrs.set_underline(match flags >> 8 {
+            0 => Underline::None,
+            1 => Underline::Single,
+            2 => Underline::Double,
+            3 => Underline::Curly,
+            4 => Underline::Dotted,
+            5 => Underline::Dashed,
+            _ => return Err(malformed()),
+        });
+        let style = Style {
+            attrs,
+            fg: color(fg)?,
+            bg: color(bg)?,
+            underline_color: color(underline)?,
+            link: 0,
+        };
+        if out.is_empty() && col != 0 {
+            out.push(Run {
+                start: 0,
+                style: Style::default(),
+            });
+        }
+        if let Some(last) = out.last_mut().filter(|last| last.start == col) {
+            last.style = style;
+        } else {
+            out.push(Run { start: col, style });
+        }
+    }
+    Ok(out)
+}
+
 impl Request {
     fn fetch(self, host: &Connection, buf: &mut Vec<u8>) -> io::Result<Page> {
         let deadline = Instant::now() + client::TIMEOUT;
@@ -206,9 +285,11 @@ impl Request {
             if text.chars().any(char::is_control) {
                 return Err(malformed());
             }
+            let runs = decode_runs(&text, row.get("runs"))?;
             let line = Line {
                 text,
                 wrapped,
+                runs,
                 ..Line::default()
             };
             lines.push((line_id, line));
@@ -249,6 +330,56 @@ mod tests {
 
     fn parse(page: &Value) -> io::Result<Page> {
         REQUEST.parse(&serde_json::to_vec(page).unwrap(), ID)
+    }
+
+    #[test]
+    fn history_runs_follow_wide_cells_accents_and_resets() {
+        let mut value = page();
+        let first = &mut value["lines"][0];
+        first["text"] = json!("界e\u{301}XY  ");
+        first["runs"] = json!([
+            [3, 0x305, 0x01010203, 25, 196],
+            [6, 0x50, 9, -1, -1],
+            [7, 0, -1, -1, -1],
+            [8, 0, -1, 4, -1]
+        ]);
+        let parsed = parse(&value).unwrap();
+        let line = &parsed.lines[0].1;
+        let runs = &line.runs;
+        assert_eq!(
+            runs.iter().map(|r| r.start).collect::<Vec<_>>(),
+            [0, 2, 3, 4, 5]
+        );
+        assert_eq!(runs[0].style, Style::default());
+        let style = runs[1].style;
+        assert_eq!(style.fg, Color::Rgb(1, 2, 3));
+        assert_eq!(style.bg, Color::Indexed(25));
+        assert_eq!(style.underline_color, Color::Indexed(196));
+        assert_eq!(style.attrs.underline(), Underline::Curly);
+        assert!(style.attrs.has(Attrs::BOLD | Attrs::ITALIC));
+        assert!(runs[2].style.attrs.has(Attrs::INVERSE | Attrs::STRIKE));
+        assert_eq!(runs[3].style, Style::default());
+        assert_eq!(runs[4].style.bg, Color::Indexed(4));
+        assert!(parsed.lines[1].1.runs.is_empty());
+    }
+
+    #[test]
+    fn malformed_styles_cannot_split_utf8_or_supply_arbitrary_attributes() {
+        for runs in [
+            json!([[1, 0, 0, 0, 0]]),
+            json!([[4, 0, 0, 0, 0]]),
+            json!([[0, 0, 0, 0, 0], [0, 1, 0, 0, 0]]),
+            json!([[0, 0x600, 0, 0, 0]]),
+            json!([[0, 0, 256, 0, 0]]),
+            json!([[0, 0, 0, -2, 0]]),
+            json!([[0, 0, 0, 0, 0x2000000]]),
+            json!([[0, 0, 0, 0]]),
+            json!("\\u001b[31m"),
+        ] {
+            let mut value = page();
+            value["lines"][0]["runs"] = runs;
+            assert!(parse(&value).is_err());
+        }
     }
 
     #[test]
