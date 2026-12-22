@@ -30,12 +30,12 @@ cd conview
 cargo build --release --locked
 ```
 
-产物为 `target\release\conview.exe`。已有匹配宿主时将其放到同一目录即可。自行构建宿主需要 [openconsole-rs 的 MSVC、SDK 和 NuGet 构建环境](https://github.com/rede97/openconsole-rs#构建)。以下命令从 ConView 根目录运行；统一回滚需要带 `scrollback:1` 协商支持的新版宿主，早期宿主仍可使用本地回滚。
+产物为 `target\release\conview.exe`。将匹配的 [OpenConsole.exe](https://github.com/rede97/openconsole-rs/releases/latest) 放到同一目录即可。以下为可选的[宿主源码构建](https://github.com/rede97/openconsole-rs#build)步骤，从 ConView 根目录运行；统一回滚需要带 `scrollback:1` 协商支持的新版宿主，早期宿主仍可使用本地回滚。
 
 ```cmd
 git clone https://github.com/rede97/openconsole-rs.git ..\openconsole-rs
 git -C ..\openconsole-rs submodule update --init --checkout -- terminal
-cargo build --release --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-host
+cargo build --release --locked --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-rs-host
 copy /Y ..\openconsole-rs\target\release\OpenConsole.exe target\release\
 cd target\release
 conview start work -- cmd.exe /d /q
