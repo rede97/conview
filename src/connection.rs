@@ -42,6 +42,7 @@ pub(crate) struct Connection {
     key: Option<Secret>,
     pid: u32,
     session_id: Option<String>,
+    pub activity: bool,
 }
 
 fn scrollback_id(info: &mut Value) -> io::Result<Option<String>> {
@@ -259,11 +260,16 @@ impl Options {
             // Pin a new session to our child before authenticating. For an existing
             // session the SDK verifies the returned PID against the control pipe.
             let session = scope.session(&self.name, key.as_ref())?;
-            let params = json!({"cols": cols, "rows": rows, "scrollback": 1});
+            let params = json!({"cols": cols, "rows": rows, "scrollback": 1, "activity": 1});
             match client::request(session, "session.attach", params, expected, deadline) {
                 Ok(mut info) => {
                     let pid = info["pid"].as_u64().expect("verified host PID") as u32;
                     let session_id = scrollback_id(&mut info)?;
+                    let activity = match info.get("activity") {
+                        None => false,
+                        Some(v) if v.as_u64() == Some(1) => true,
+                        _ => return Err(io::ErrorKind::InvalidData.into()),
+                    };
                     let vt = pipe::open_overlapped(session, "vt", Some(pid))?;
                     let connection = Connection {
                         scope,
@@ -271,6 +277,7 @@ impl Options {
                         key,
                         pid,
                         session_id,
+                        activity,
                     };
                     return Ok((Arc::new(connection), vt));
                 }

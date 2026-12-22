@@ -68,6 +68,14 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 | 回看 | 滚轮、右侧滚动条或 Shift+PageUp / PageDown；Shift+Home / End 到开头或末尾。输入时返回实时画面。 |
 | 分离 | `Ctrl+]` 或关闭窗口。 |
 
+## 任务状态
+
+支持状态扩展的宿主会在重连时恢复应用最后上报的状态，不要求开启 `--history`。ConView 在窗口标题、底部细条和 Windows 任务栏显示进度。关闭窗口后不留托盘进程；重连只恢复显示，不重复提醒。
+
+- `OSC 9;4;状态;百分比`：0 清除、1 进度、2 错误、3 进行中（进度未知）、4 暂停。比如 `printf '\033]9;4;1;42\007'` 表示 42%。进度达到 100% 或清除进度不等于执行成功。
+- `OSC 133;C` 开始命令，`OSC 133;D;退出码` 报告结果：0 成功、非零失败，未提供退出码仅显示已结束。需要 Shell 或应用主动上报，不能根据输出静默判断。
+- 新的错误或完成状态、实时 OSC 9 / 777 通知可以提醒后台窗口，不抢焦点、不弹出应用提供的通知正文。这些状态来自终端应用，不能作为授权或自动执行操作的依据。
+
 ## 架构与许可
 
 ConView 源自 ReConsole 的 `reconsole-view` 原型。客户端通过 `openconsole-protocol` 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析 VT、编码按键和鼠标，由 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。它不启动 Winc 编辑器或 `winc-pty` 辅助进程。关闭窗口即可释放客户端显示状态。

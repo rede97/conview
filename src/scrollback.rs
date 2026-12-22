@@ -1,5 +1,6 @@
 //! Negotiated output is a sequence of length-prefixed VT records and fixed
-//! commit markers. Terminal escapes can never impersonate a host marker.
+//! commit or activity markers. VT payloads cannot corrupt record boundaries.
+use crate::activity::Activity;
 use crate::pages::Page;
 use std::collections::BTreeMap;
 use std::io;
@@ -23,25 +24,28 @@ pub struct Decoder {
     used: usize,
     payload: usize,
     previous: Boundary,
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Self {
-            header: [0; 36],
-            used: 0,
-            payload: 0,
-            previous: Boundary::default(),
-        }
-    }
+    history: bool,
+    activity: bool,
 }
 
 pub enum Record<'a> {
     Bytes(&'a [u8]),
     Commit(Boundary),
+    Activity(Activity, bool),
 }
 
 impl Decoder {
+    pub fn new(history: bool, activity: bool) -> Self {
+        Self {
+            header: [0; 36],
+            used: 0,
+            payload: 0,
+            previous: Boundary::default(),
+            history,
+            activity,
+        }
+    }
+
     // The payload can be a large snapshot. Pass fragments directly to Winc,
     // which already handles fragmented UTF-8 and control sequences.
     pub fn feed(&mut self, mut data: &[u8], mut emit: impl FnMut(Record<'_>)) -> io::Result<()> {
@@ -53,19 +57,31 @@ impl Decoder {
                 self.payload -= n;
                 continue;
             }
-            let end = if self.used < 4 { 4 } else { self.header.len() };
+            let end = if self.used < 4 {
+                4
+            } else if self.header[0] == 0xff {
+                8
+            } else {
+                self.header.len()
+            };
             let n = data.len().min(end - self.used);
             self.header[self.used..self.used + n].copy_from_slice(&data[..n]);
             self.used += n;
             data = &data[n..];
             if self.used == 4 {
-                self.payload = u32::from_le_bytes(self.header[..4].try_into().unwrap()) as usize;
-                if self.payload > 16 << 20 {
-                    return Err(io::ErrorKind::InvalidData.into());
+                match u32::from_le_bytes(self.header[..4].try_into().unwrap()) {
+                    0 if self.history => (),
+                    u32::MAX if self.activity => (),
+                    n @ 1..=0x0100_0000 => {
+                        self.payload = n as usize;
+                        self.used = 0;
+                    }
+                    _ => return Err(io::ErrorKind::InvalidData.into()),
                 }
-                if self.payload != 0 {
-                    self.used = 0;
-                }
+            } else if self.used == 8 && end == 8 {
+                let (state, initial) = Activity::decode(self.header[4..8].try_into().unwrap())?;
+                self.used = 0;
+                emit(Record::Activity(state, initial));
             } else if self.used == self.header.len() {
                 let field =
                     |i: usize| u64::from_le_bytes(self.header[i..i + 8].try_into().unwrap());
@@ -282,6 +298,33 @@ mod tests {
     }
 
     #[test]
+    fn activity_without_history_rejects_unnegotiated_and_malformed_records() {
+        let mut wire = [255, 255, 255, 255, 2, 30, 0, 0];
+        assert!(Decoder::new(true, false).feed(&wire, |_| {}).is_err());
+        let mut parser = Decoder::new(false, true);
+        let mut state = None;
+        parser
+            .feed(&wire, |r| {
+                if let Record::Activity(a, false) = r {
+                    state = Some(a)
+                }
+            })
+            .unwrap();
+        assert_eq!(state.unwrap().kind, crate::activity::Kind::Error);
+        assert!(parser.feed(&[0; 4], |_| {}).is_err());
+        for data in [
+            [8, 0, 0, 0],
+            [1, 101, 0, 0],
+            [5, 0, 2, 0],
+            [3, 0, 0, 1],
+            [6, 77, 0, 0],
+        ] {
+            wire[4..].copy_from_slice(&data);
+            assert!(Decoder::new(false, true).feed(&wire, |_| {}).is_err());
+        }
+    }
+
+    #[test]
     fn markers_survive_fragmentation_and_payload_is_not_a_control_channel() {
         let payload = b"\x1b[H\x1b]9;fake\x07\0\0\0\0";
         let mut wire = (payload.len() as u32).to_le_bytes().to_vec();
@@ -290,8 +333,10 @@ mod tests {
         for v in [9u64, 2, 400, 592] {
             wire.extend_from_slice(&v.to_le_bytes());
         }
+        wire.extend_from_slice(&[255, 255, 255, 255, 1, 82, 1, 0]);
         for width in 1..=wire.len() {
-            let mut parser = Decoder::default();
+            let mut parser = Decoder::new(true, true);
+            let mut activity = Vec::new();
             let mut bytes = Vec::new();
             let mut marks = Vec::new();
             for chunk in wire.chunks(width) {
@@ -299,10 +344,12 @@ mod tests {
                     .feed(chunk, |record| match record {
                         Record::Bytes(data) => bytes.extend_from_slice(data),
                         Record::Commit(b) => marks.push(b),
+                        Record::Activity(a, initial) => activity.push((a.kind, a.value, initial)),
                     })
                     .unwrap();
             }
             assert_eq!(bytes, payload);
+            assert_eq!(activity, [(crate::activity::Kind::Progress, 82, true)]);
             assert_eq!(
                 marks,
                 [Boundary {

@@ -3,6 +3,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod composition;
 mod connection;
 mod controls;
@@ -11,6 +12,7 @@ mod input;
 mod pages;
 mod render;
 mod scrollback;
+mod taskbar;
 mod terminal;
 mod text;
 
@@ -40,8 +42,30 @@ struct Session {
     layout: Layout,
     focused: bool,
     blink_hidden: bool,
+    activity: activity::Activity,
+    taskbar: taskbar::Taskbar,
+    title_dirty: bool,
     controls: controls::Controls,
     input: Vec<u8>,
+}
+
+impl Session {
+    // App::update also runs for minimized windows. Don't defer taskbar updates
+    // until a paint, and never flash for a restored status.
+    fn update(&mut self) -> io::Result<Option<std::time::Duration>> {
+        let delay = self.terminal.update()?;
+        let notify = std::mem::take(&mut self.terminal.notify);
+        let changed = self.terminal.activity != self.activity;
+        if changed {
+            self.activity = self.terminal.activity;
+            self.title_dirty = true;
+            self.terminal.screen.revision += 1;
+        }
+        if notify || changed {
+            self.taskbar.set(self.activity, notify);
+        }
+        Ok(delay)
+    }
 }
 
 impl View {
@@ -60,14 +84,18 @@ impl View {
                 layout,
                 focused: ui.window_focused(),
                 blink_hidden: false,
+                activity: activity::Activity::default(),
+                taskbar: taskbar::Taskbar::default(),
+                title_dirty: true,
                 controls: controls::Controls::default(),
                 input: Vec::new(),
             });
         }
         let s = self.active.as_mut().unwrap();
+        s.taskbar.bind(ui);
         // Drain queued output at the old size. A redraw triggered by resize must
         // be parsed only after both ends have switched to the new grid.
-        if let Some(delay) = s.terminal.update()? {
+        if let Some(delay) = s.update()? {
             ui.request_repaint_after(delay);
         }
         if s.terminal.screen.closed {
@@ -129,13 +157,14 @@ impl View {
             return Ok(());
         }
         let status = screen.history_status();
-        if changed || s.history_status != status {
+        if changed || s.title_dirty || s.history_status != status {
+            s.title_dirty = false;
             s.history_status = status;
             let suffix = status.unwrap_or_default();
             let separator = if status.is_some() { "    ·    " } else { "" };
             ui.set_title(format_args!(
-                "{}    ·    {} × {}{separator}{suffix}    —    ConView",
-                s.title, size.cols, size.rows
+                "{}{}    ·    {} × {}{separator}{suffix}    —    ConView",
+                s.activity, s.title, size.cols, size.rows
             ));
         }
         if screen.revision != revision {
@@ -164,7 +193,7 @@ impl App for View {
             app.quit();
         } else if let Some(s) = &mut self.active {
             // Even a minimized TUI may be blocked on a device query.
-            if let Err(e) = s.terminal.update() {
+            if let Err(e) = s.update() {
                 message(&e.to_string(), true);
                 app.quit();
             } else if s.terminal.screen.closed {
@@ -183,6 +212,7 @@ impl App for View {
                 s.blink_hidden,
                 &s.controls,
             );
+            s.activity.paint(frame, rect);
         }
     }
 }

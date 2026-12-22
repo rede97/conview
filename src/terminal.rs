@@ -346,14 +346,17 @@ pub struct Terminal {
     pub stream: Arc<File>,
     output: mpsc::Receiver<(Buffer, usize)>,
     recycle: mpsc::SyncSender<Buffer>,
-    remote: Option<(Decoder, Pages)>,
+    decoder: Option<Decoder>,
+    pages: Option<Pages>,
+    pub activity: crate::activity::Activity,
+    pub notify: bool,
 }
 
 impl Terminal {
     pub fn open(file: File, size: Size, waker: Waker, host: &Arc<Connection>) -> io::Result<Self> {
-        let remote = host
-            .has_scrollback()
-            .then(|| (Decoder::default(), Pages::new(host.clone(), waker.clone())));
+        let history = host.has_scrollback();
+        let decoder = (history || host.activity).then(|| Decoder::new(history, host.activity));
+        let pages = history.then(|| Pages::new(host.clone(), waker.clone()));
         let stream = Arc::new(file);
         let reader = stream.clone();
         let (recycle, free) = mpsc::sync_channel::<Buffer>(BUFFERS);
@@ -377,8 +380,11 @@ impl Terminal {
                 waker.wake();
             })?;
         Ok(Self {
-            screen: Screen::with_history(size, remote.is_some()),
-            remote,
+            screen: Screen::with_history(size, history),
+            decoder,
+            pages,
+            activity: crate::activity::Activity::default(),
+            notify: false,
             stream,
             output,
             recycle,
@@ -391,10 +397,14 @@ impl Terminal {
         for _ in 0..BUFFERS {
             match self.output.try_recv() {
                 Ok((buf, n)) => {
-                    if let Some((decoder, _)) = &mut self.remote {
+                    if let Some(decoder) = &mut self.decoder {
                         decoder.feed(&buf[..n], |record| match record {
                             Record::Bytes(data) => screen.term.feed(data),
                             Record::Commit(mark) => screen.commit(mark),
+                            Record::Activity(state, initial) => {
+                                self.notify |= state.alert(self.activity, initial);
+                                self.activity = state;
+                            }
                         })?;
                     } else {
                         screen.term.feed(&buf[..n]);
@@ -410,10 +420,17 @@ impl Terminal {
             }
         }
         if received {
-            // Ignore side effects, including OSC 52. Taking command blocks lets
-            // Winc retire metadata for prompts that have left scrollback.
-            let events = screen.term.take_events();
-            if events.iter().any(|e| matches!(e, Event::Command(_))) {
+            // Never surface application-supplied notification text, copy to
+            // the clipboard or execute shell actions. Only request attention.
+            let mut commands = false;
+            for event in screen.term.take_events() {
+                match event {
+                    Event::Notify { .. } => self.notify = true,
+                    Event::Command(_) => commands = true,
+                    _ => {}
+                }
+            }
+            if commands {
                 let _ = screen.term.take_blocks();
             }
             // Queries must not wait for the end of a synchronized frame.
@@ -422,7 +439,7 @@ impl Terminal {
                 pipe::write_all(&self.stream, &responses, 1000)?;
             }
         }
-        if let Some((_, pages)) = &mut self.remote {
+        if let Some(pages) = &mut self.pages {
             let visible = screen.visible_history();
             let archive = screen.archive.as_mut().unwrap();
             if let Some(result) = pages.poll() {
