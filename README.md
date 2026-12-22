@@ -1,0 +1,75 @@
+# ConView
+
+A lightweight, CPU-rendered Windows terminal for persistent [OpenConsole](https://github.com/rede97/openconsole-rs) sessions. Close the window, leave the process running, and attach again when you need it.
+
+ConView 是面向长期运行的 Shell、TUI 和 Agent 的单窗口客户端。关闭窗口只断开连接，宿主继续维护当前屏幕和应用进程。重新接入不会重启命令。无需 WebView、`conpty.dll`、常驻图形界面或 [ReConsole](https://github.com/rede97/ReConsole) 服务。
+
+## 快速开始
+
+运行时需要在同一可信目录放置 `conview.exe` 与 **openconsole-rs 版本的 `OpenConsole.exe`**。系统自带的控制台宿主不支持本项目的 `--persistent` 协议。不要替换 Windows 系统文件。
+
+```cmd
+conview start work -- cmd.exe /d /q
+```
+
+在窗口里输入 `set MARK=alive`，关闭窗口或按 **Ctrl+]**，再执行：
+
+```cmd
+conview attach work
+```
+
+输入 `echo %MARK%`，原来的 Shell 仍会输出 `alive`。要结束会话，请在 Shell 中执行 `exit`，或使用同目录的可选工具 `openconsole-cli kill work`。最后一个控制台进程退出后，会话和内存历史随之消失。不能跨注销、重启或宿主退出恢复。
+
+## 从源码构建
+
+Windows x64、Rust stable（MSVC，2024 edition）、Git。构建客户端只需 Rust 工具链和 Windows 链接环境，不编译宿主。首次构建需要从 GitHub 和 crates.io 获取依赖。
+
+```cmd
+git clone https://github.com/rede97/conview.git
+cd conview
+cargo build --release --locked
+```
+
+产物为 `target\release\conview.exe`。已有匹配宿主时将其放到同一目录即可。自行构建宿主需要 [openconsole-rs 的 MSVC、SDK 和 NuGet 构建环境](https://github.com/rede97/openconsole-rs#构建)。以下命令从 ConView 根目录运行，检出与 `Cargo.toml` 中的协议库一致的版本：
+
+```cmd
+git clone https://github.com/rede97/openconsole-rs.git ..\openconsole-rs
+git -C ..\openconsole-rs switch --detach 666fd2b46948e9cd70de12c3553a5569bc91df09
+git -C ..\openconsole-rs submodule update --init --checkout -- terminal
+cargo build --release --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-host
+copy /Y ..\openconsole-rs\target\release\OpenConsole.exe target\release\
+cd target\release
+conview start work -- cmd.exe /d /q
+```
+
+开发检查：`cargo fmt --check`、`cargo test --release --locked`。测试覆盖终端增量帧、主备屏、同步输出、滚动、字形边界、文本选择、输入法和查找。
+
+## 使用与安全
+
+```cmd
+conview start coding --namespace dev --history 256KiB --key-file "%LOCALAPPDATA%\coding.rckey" -- omp.exe
+conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" --font "Consolas, 'JetBrainsMono NF', 微软雅黑" --font-size 16
+```
+
+第一条命令需要已安装 `omp.exe`，也可以替换为其他程序。两条命令之间先关闭窗口；每个会话同时只允许一个交互连接。
+
+- `start` 创建独立宿主，`attach` 连接已有宿主。每个窗口只接入一个会话。`--namespace` 默认为 `default`，仅用于分组，不是访问凭据。直接创建的会话不会自动注册给 ReConsole 服务。
+- 默认信任同用户、同登录会话、同完整性级别的本机进程。可选 `--key-file` 使用当前用户的 Windows DPAPI 凭据；创建时指定可信目录中尚不存在的文件，重连时使用原文件。不要提交凭据或通过命令行传明文密钥。能够读取密钥的同用户程序也可能解密它。**终端输入等同于以会话用户身份执行命令。** 不提供远程监听。
+- `--history` 仅在启动时设置宿主的内存历史预算，默认关闭。当前重连恢复主备屏与实时输出，不自动回填宿主历史。搜索、选择和回看只覆盖当前屏幕与本次连接的最多 128 行本地回滚，备用屏不展示主屏回滚。
+- 使用 VS Code Dark+ 配色。`--font` 按顺序指定已安装字体族，缺字时回退。默认使用 Consolas、JetBrainsMono NF、Microsoft YaHei，不捆绑字体。`--font-size` 为 8–36 逻辑像素，默认 16。窗口大小决定应用的字符网格。
+
+| 操作 | 鼠标或快捷键 |
+| --- | --- |
+| 选择 | 拖选、双击选词、三击选行，`Ctrl+Shift+A` 全选。应用接管鼠标时按住 Shift 可本地选择。 |
+| 复制与粘贴 | 右键菜单；`Ctrl+Shift+C` 复制，`Ctrl+V` 或 `Ctrl+Shift+V` 粘贴。`Ctrl+C` 有选区时复制，没选区时发给程序。 |
+| 查找 | `Ctrl+Shift+F` 打开，不区分大小写的字面量搜索。Enter / Shift+Enter 循环定位，Esc 关闭。查找框不改变网格。 |
+| 回看 | 滚轮、右侧滚动条或 Shift+PageUp / PageDown；Shift+Home / End 到开头或末尾。输入时返回实时画面。 |
+| 分离 | `Ctrl+]` 或关闭窗口。 |
+
+## 架构与许可
+
+ConView 源自 ReConsole 的 `reconsole-view` 原型。客户端通过 `openconsole-protocol` 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析 VT、编码按键和鼠标，由 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。它不启动 Winc 编辑器或 `winc-pty` 辅助进程。关闭窗口即可释放客户端显示状态。
+
+ConView is free software licensed under the **GNU General Public License, version 3 or (at your option) any later version** (`GPL-3.0-or-later`). It is provided without warranty. See [LICENSE](LICENSE).
+
+ConView 与 Winc 当前的项目许可一致。当前依赖仍固定在 Apache-2.0 许可的 [Winc v0.1.970](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-pty)，网格、块元素和 Powerline 绘制改编自同一版本的[终端视图](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-app/src/view/terminal)。保留第三方 [NOTICE](NOTICE) 和 [Apache-2.0 许可](LICENSE-Apache-2.0)。宿主是独立项目，不随此仓库分发。

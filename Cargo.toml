@@ -1,0 +1,27 @@
+[package]
+name = "conview"
+version = "0.1.0"
+edition = "2024"
+description = "A CPU-rendered Windows terminal client for persistent OpenConsole sessions"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/rede97/conview"
+publish = false
+
+[dependencies]
+# Winc v0.1.970: keep the terminal and emoji width tables in sync.
+winc-pty = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
+winc-emoji = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
+cpui = "0.4.3"
+openconsole-protocol = { git = "https://github.com/rede97/openconsole-rs.git", rev = "666fd2b46948e9cd70de12c3553a5569bc91df09" }
+serde_json = "1"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+panic = "abort"
