@@ -5,11 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
-# The ordinary ConView checkout remains buildable without MSBuild or Terminal.
+# The exported core.toml supplies one precompiled OpenConsole core to both consumers.
 [dependencies]
 conview = { path = ".." }
-openconsole-rs-core = { path = "../../openconsole-rs/crates/openconsole-core" }
-openconsole-rs-host = { path = "../../reconsole-openconsole/crates/openconsole-host" }
+reconsole-tty-windows = { path = "../../console_test/hosts/reconsole-tty-windows" }
 
 [profile.release]
 opt-level = "s"

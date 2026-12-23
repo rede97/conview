@@ -18,7 +18,7 @@ conview start work -- cmd.exe /d /q
 conview attach work
 ```
 
-输入 `echo %MARK%`，原来的 Shell 仍会输出 `alive`。要结束会话，请在 Shell 中执行 `exit`，或使用同目录的可选工具 `openconsole-cli kill work`。最后一个控制台进程退出后，会话和内存历史随之消失。不能跨注销、重启或宿主退出恢复。
+输入 `echo %MARK%`，原来的 Shell 仍会输出 `alive`。要结束会话，请在 Shell 中执行 `exit`。最后一个控制台进程退出后，会话和内存历史随之消失。不能跨注销、重启或宿主退出恢复。
 
 ## 从源码构建
 
@@ -33,22 +33,35 @@ cd conview
 cargo build --release --locked
 ```
 
-产物为 `target\release\conview.exe`。把上述持久宿主放到同目录即可。也可以在 Git Bash 下用本地宿主包生成 `target/dist/conview-windows-x64.zip`（或 ARM64）。脚本不下载宿主；传入可信来源的 ZIP SHA-256，例如同一版本 `SHA256SUMS` 中对应的值。若尚无发布包，可先在 ReConsole 源码根目录运行 `bash packaging/windows/host.sh x64`，然后使用其 `target/dist` 下的本地产物。
+产物为 `target\release\conview.exe`。把上述持久宿主放到同目录即可。也可以在 Git Bash 下用本地宿主包生成 `target/dist/conview-windows-x64.zip`（或 ARM64）。脚本不下载宿主；传入可信来源的 ZIP SHA-256，例如同一版本 `SHA256SUMS` 中对应的值。若尚无发布包，可按下节从源码构建宿主。
 
 ```bash
 bash tools/package.sh /path/to/reconsole-tty-windows-x64.zip "$HOST_SHA256"
 ```
 
-ReConsole 当前独立宿主包使用 openconsole-rs v0.1.0，只提供原始 VT。**彩色历史分页和活动提示取决于宿主协商结果**，两项可以单独启用。如果要从源码构建支持这些能力的宿主，把 `openconsole-rs`（内核）和 `reconsole-openconsole`（持久宿主）两份工作树与 ConView 并排放置。安装 Windows SDK、目标架构的 MSVC C++ 工具并从 ConView 根目录执行：
+**彩色历史分页和活动提示取决于宿主协商结果**，两项可单独启用。旧版 openconsole-rs v0.1.0 宿主只提供原始 VT。
 
-```cmd
-git -C ..\openconsole-rs submodule update --init --checkout -- terminal
-cargo build --release --locked --manifest-path ..\reconsole-openconsole\Cargo.toml -p openconsole-rs-host --target-dir target\persistent
-copy /Y target\persistent\release\OpenConsole.exe target\release\
-copy /Y ..\openconsole-rs\LICENSE-Microsoft-Terminal target\release\
-cd target\release
-conview start work -- cmd.exe /d /q
+### 从源码构建持久宿主或组合版
+
+使用现成宿主包的普通客户端可跳过本节。源码构建需要并排的 `conview`、`console_test`（ReConsole）和 `openconsole-rs` 三份工作树。Windows 持久宿主在 `console_test/hosts/reconsole-tty-windows`，控制台内核由 [openconsole-rs](https://github.com/rede97/openconsole-rs) 导出为预编译 SDK。使用相同的 Rust 工具链、目标架构和 MSVC 环境。安装 Windows SDK 和目标架构的 MSVC C++ 工具，从 ConView 根目录在 Git Bash 中执行：
+
+```bash
+cd ../openconsole-rs
+git submodule update --init --checkout -- terminal
+bash tools/export-core.sh
+cd ../conview
 ```
+
+生成的 `target/core-sdk/core.toml` 为持久宿主和组合版提供同一份 `openconsole_rs_core`、原生库搜索路径、静态 CRT 和 `OPENCONSOLE_CORE_SDK`。不要仅设置环境变量或单独复制 `.rlib`。切换 Rust 工具链、目标架构或更新内核后，重新导出 SDK。
+
+需要单独的持久版 `OpenConsole.exe` 时，在 ConView 根目录继续执行：
+
+```bash
+cargo --config ../openconsole-rs/target/core-sdk/core.toml build --release --locked --manifest-path ../console_test/hosts/reconsole-tty-windows/Cargo.toml --target-dir target/persistent
+cp target/persistent/release/OpenConsole.exe ../console_test/LICENSE-Microsoft-Terminal target/release/
+```
+
+也可以在 ReConsole 根目录运行 `OPENCONSOLE_CORE_CONFIG=../openconsole-rs/target/core-sdk/core.toml bash packaging/windows/host.sh x64` 生成本地持久宿主包 `target/dist/reconsole-tty-windows-x64.zip`。ARM64 使用匹配的原生工具链和 SDK，将 `x64` 换成 `arm64`。
 
 开发检查：`cargo fmt --check`、`cargo test --release --locked`。测试覆盖终端增量帧、主备屏、同步输出、滚动、字形边界、文本选择、输入法和查找。
 
@@ -68,10 +81,15 @@ conview attach work --runtime projects
 
 ## 独立图形宿主 openconsole-cpui.exe
 
-这是另一种构建，不替换 `conview.exe`。按上节源码构建要求准备 `openconsole-rs` 和 `reconsole-openconsole`。组合版将独立的持久宿主与本地窗口链接到同一份 `openconsole-rs-core`，不依赖外置宿主包即可自托管。从 ConView 根目录构建：
+这是另一种构建，不替换 `conview.exe`。按上文导出 Core SDK 后，在 ConView 根目录用 Git Bash 构建。组合版将 ReConsole 持久宿主和本地窗口链接到同一份预编译内核，直接启动和自托管不需要外置宿主包。
+
+```bash
+cargo --config ../openconsole-rs/target/core-sdk/core.toml build --manifest-path openconsole-cpui/Cargo.toml --release --locked
+```
+
+在 `cmd.exe` 中试用：
 
 ```cmd
-cargo build --release --locked --manifest-path openconsole-cpui\Cargo.toml
 cd openconsole-cpui\target\release
 openconsole-cpui
 openconsole-cpui --width 100 --height 32 -- cmd.exe /d

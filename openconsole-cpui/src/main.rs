@@ -141,7 +141,7 @@ impl Display for Desktop {
 
 fn main() -> ExitCode {
     match mode(std::env::args_os().skip(1)) {
-        Mode::Host => openconsole_rs_host::run(),
+        Mode::Host => reconsole_tty_windows::run(),
         Mode::Client => conview::client(conview::DirectHost::Embedded),
         Mode::Help => {
             conview::show_help(

@@ -1898,11 +1898,13 @@ dependencies = [
 name = "reconsole"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "reconsole-platform-windows",
  "reconsole-tty",
- "reconsole-tty-unix",
- "reconsole-tty-windows",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1922,29 +1924,10 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "hmac",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "reconsole-tty-unix"
-version = "0.1.0"
-dependencies = [
- "libc",
- "reconsole-tty",
- "serde_json",
- "zeroize",
-]
-
-[[package]]
-name = "reconsole-tty-windows"
-version = "0.1.0"
-dependencies = [
- "reconsole-platform-windows",
- "reconsole-tty",
- "serde_json",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
