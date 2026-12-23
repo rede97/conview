@@ -43,6 +43,25 @@ conview start work -- cmd.exe /d /q
 
 开发检查：`cargo fmt --check`、`cargo test --release --locked`。测试覆盖终端增量帧、主备屏、同步输出、滚动、字形边界、文本选择、输入法和查找。
 
+## 独立图形宿主 openconsole-cpui.exe
+
+这是另一种构建，不替换 `conview.exe`。工作树需要与 `openconsole-rs` 并排，后者包含 `terminal` 子模块和支持 `run_local` 的内核。按宿主要求安装 MSVC C++ 工具和 Windows SDK，从 ConView 根目录构建：
+
+```cmd
+cargo build --release --locked --manifest-path openconsole-cpui\Cargo.toml
+cd openconsole-cpui\target\release
+openconsole-cpui
+openconsole-cpui --width 100 --height 32 -- cmd.exe /d
+openconsole-cpui node.exe --version
+openconsole-cpui start work --history 1MiB -- cmd.exe /d
+openconsole-cpui attach work
+```
+
+- 直接启动：无参数默认 `cmd.exe`，支持隐式命令或 `-- PROGRAM ...`。本机 ConDrv 与 CPUI 窗口在同一进程，直接读取原生单元格、样式和光标，不启动第二个宿主，不解析第二份 VT。关窗关闭该控制台，`Ctrl+]` 发送给应用。`--` 也可消除名为 `start`、`attach` 的程序与子命令的歧义。
+- 托管：`start` 用自身的 `--persistent` 模式创建独立后台进程；`attach` 也可连接同目录既有的 `OpenConsole.exe`。两者共享 ConView 的命名空间、凭据、回滚、字体、选择、查找和任务栏提示。只要使用组合版启动和连接，就不依赖其他程序文件。关窗或 `Ctrl+]` 仅分离。旧版 SDK 仅信任名为 `OpenConsole.exe` 的宿主，连接组合版托管的会话请使用组合版或新版 SDK。
+- 无头：`--persistent NAME ... -- PROGRAM` 直接托管，`--headless` 走原有 ConPTY 入口，均不创建 CPUI 窗口。微软 `conpty.dll` 固定启动同目录 `OpenConsole.exe`，要验证组合版可在**独立应用目录**将其复制为此文件名；不要替换系统文件。`-ForceV1` 和 `-Embedding` 不提供旧版控制台或系统 COM 接管。
+- 发布组合版时一并保留本仓库许可、NOTICE 及 openconsole-rs 的 `LICENSE-Microsoft-Terminal`。
+
 ## 使用与安全
 
 ```cmd
@@ -58,6 +77,7 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 - 历史行保留索引色、真彩色、背景、粗体、暗淡、斜体、反色、闪烁、删除线、上划线和彩色下划线。窗口失焦时闪烁文字保持可见。索引色使用当前主题，不恢复自定义调色板或超链接。历史页不重放旧 VT；只提供文本的宿主仍可回看。
 - 每页最多 128 行，窗口缓存最近浏览位置附近的最多 512 行，正文与样式软预算合计 1 MiB（优先保留可见行）。查找、全选和复制只访问当前连续加载的内容，不会自动下载整份历史。复制为纯文本，软换行拼接。历史按记录时的物理行显示，窗口变窄时用 `Shift+←` / `Shift+→` 横移查看旧行。
 - 旧版宿主或 `--history 0` 使用本次连接最多 128 行的本地回滚，关窗后不保留。
+- `CSI 2 J` 只清当前屏幕，`CSI 3 J` 清除主屏回滚。支持后者的 `clear` 和 `cmd.exe` 的 `cls` 清屏后不能再向上滚到旧内容。备用屏内清除不影响主屏回滚。清屏不是安全擦除：显式开启的宿主历史导出仍按预算保留记录。
 - 使用 VS Code Dark+ 配色。`--font` 按顺序指定已安装字体族，缺字时回退。默认使用 Consolas、JetBrainsMono NF、Microsoft YaHei，不捆绑字体。`--font-size` 为 8–36 逻辑像素，默认 16。窗口大小决定应用的字符网格。
 
 | 操作 | 鼠标或快捷键 |
@@ -78,7 +98,7 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 
 ## 架构与许可
 
-ConView 源自 ReConsole 的 `reconsole-view` 原型。客户端通过 [openconsole-rs-protocol](https://crates.io/crates/openconsole-rs-protocol) 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析 VT、编码按键和鼠标，由 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。它不启动 Winc 编辑器或 `winc-pty` 辅助进程。关闭窗口即可释放客户端显示状态。
+ConView 源自 ReConsole 的 `reconsole-view` 原型。连接模式通过 [openconsole-rs-protocol](https://crates.io/crates/openconsole-rs-protocol) 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析宿主发送的 VT；组合版本地模式直接使用原生屏幕。两者共享输入编码、文字处理和 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制代码，不启动 Winc 编辑器或 `winc-pty` 辅助进程。
 
 ConView is free software licensed under the **GNU General Public License, version 3 or (at your option) any later version** (`GPL-3.0-or-later`). It is provided without warranty. See [LICENSE](LICENSE).
 

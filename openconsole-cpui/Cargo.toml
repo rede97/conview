@@ -1,0 +1,21 @@
+[package]
+name = "openconsole-cpui"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# The ordinary ConView checkout remains buildable without MSBuild or Terminal.
+[dependencies]
+conview = { path = ".." }
+openconsole-rs-core = { path = "../../openconsole-rs/crates/openconsole-core" }
+openconsole-rs-host = { path = "../../openconsole-rs/crates/openconsole-host" }
+
+[patch.crates-io]
+openconsole-rs-protocol = { path = "../../openconsole-rs/crates/openconsole-protocol" }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+panic = "abort"

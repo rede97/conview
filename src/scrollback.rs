@@ -7,7 +7,7 @@ use std::io;
 use std::ops::Range;
 use winc_pty::Line;
 
-const LIMIT: usize = 512;
+pub(crate) const LIMIT: usize = 512;
 const TEXT_LIMIT: usize = 1 << 20;
 const PAGE_ROWS: usize = 128;
 
@@ -126,6 +126,28 @@ pub struct Archive {
 }
 
 impl Archive {
+    // Local scrolls arrive with the grid and cannot be fetched again. Advance
+    // across dropped batches by their absolute cutoff, not by the queue length.
+    pub fn append(&mut self, next: u64, rows: &mut std::collections::VecDeque<Line>) -> Boundary {
+        let start = next - rows.len() as u64;
+        if start != self.mark.next {
+            self.rows.clear();
+            self.bytes = 0;
+        }
+        for (id, line) in (start..).zip(rows.drain(..)) {
+            self.bytes += line_cost(&line);
+            self.rows.insert(id, line);
+        }
+        while self.rows.len() > LIMIT || (self.bytes > TEXT_LIMIT && self.rows.len() > 1) {
+            self.bytes -= line_cost(&self.rows.pop_first().unwrap().1);
+        }
+        Boundary {
+            first: self.rows.first_key_value().map_or(next, |(&id, _)| id),
+            next,
+            ..self.mark
+        }
+    }
+
     pub fn advance(&mut self, mark: Boundary) {
         if self.mark.generation != mark.generation {
             self.rows.clear();

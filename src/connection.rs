@@ -93,6 +93,12 @@ fn font_list(mut list: &str) -> io::Result<Vec<String>> {
     }
 }
 
+pub fn default_fonts() -> Vec<String> {
+    ["Consolas", "JetBrainsMono NF", "Microsoft YaHei"]
+        .map(String::from)
+        .into()
+}
+
 impl Options {
     pub fn parse() -> io::Result<Self> {
         let mut args = env::args_os().skip(1);
@@ -157,11 +163,7 @@ impl Options {
         Ok(Self {
             name,
             namespace: namespace.unwrap_or_else(|| pipe::DEFAULT_NAMESPACE.to_owned()),
-            fonts: fonts.unwrap_or_else(|| {
-                ["Consolas", "JetBrainsMono NF", "Microsoft YaHei"]
-                    .map(String::from)
-                    .into()
-            }),
+            fonts: fonts.unwrap_or_else(default_fonts),
             font_size: font_size.unwrap_or(16.0),
             key_file,
             history,
@@ -176,7 +178,12 @@ impl Options {
             .transpose()
     }
 
-    pub fn connect(&self, cols: u16, rows: u16) -> io::Result<(Arc<Connection>, File)> {
+    pub fn connect(
+        &self,
+        cols: u16,
+        rows: u16,
+        program: crate::Host,
+    ) -> io::Result<(Arc<Connection>, File)> {
         let scope = pipe::Namespace::current(&self.namespace)?;
         if self.program.is_empty() {
             return self.attach(scope, None, cols, rows);
@@ -185,7 +192,7 @@ impl Options {
         if !(2..=500).contains(&cols) || !(2..=300).contains(&rows) {
             return Err(invalid("invalid initial terminal dimensions"));
         }
-        let mut child = self.launch(cols, rows)?;
+        let mut child = self.launch(cols, rows, program)?;
         let result = self.attach(scope, Some(&mut child), cols, rows);
         // Roll back only our own launch, never a host found by name.
         if result.is_err() && child.kill().is_ok() {
@@ -194,8 +201,12 @@ impl Options {
         result
     }
 
-    fn launch(&self, cols: u16, rows: u16) -> io::Result<Child> {
-        let mut host = Command::new(env::current_exe()?.with_file_name("OpenConsole.exe"));
+    fn launch(&self, cols: u16, rows: u16, program: crate::Host) -> io::Result<Child> {
+        let mut image = env::current_exe()?;
+        if matches!(program, crate::Host::Adjacent) {
+            image.set_file_name("OpenConsole.exe");
+        }
+        let mut host = Command::new(image);
         host.arg("--persistent")
             .arg(&self.name)
             .arg("--namespace")

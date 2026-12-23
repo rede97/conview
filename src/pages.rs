@@ -140,11 +140,11 @@ fn receive(
     }
 }
 
-fn color(value: &Value) -> io::Result<Color> {
-    match value.as_i64() {
-        Some(-1) => Ok(Color::Default),
-        Some(n @ 0..=255) => Ok(Color::Indexed(n as u8)),
-        Some(n @ 0x1000000..=0x1ffffff) => Ok(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)),
+fn color(value: i32) -> io::Result<Color> {
+    match value {
+        -1 => Ok(Color::Default),
+        n @ 0..=255 => Ok(Color::Indexed(n as u8)),
+        n @ 0x1000000..=0x1ffffff => Ok(Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)),
         _ => Err(malformed()),
     }
 }
@@ -161,18 +161,64 @@ fn decode_runs(text: &str, value: Option<&Value>) -> io::Result<Vec<Run>> {
         .ok_or_else(malformed)?;
     let prefix = runs.first().is_some_and(|run| run[0].as_u64() != Some(0));
     let mut out: Vec<Run> = Vec::with_capacity(runs.len() + usize::from(prefix));
-    let mut chars = cells(text);
-    let mut byte = 0;
-    let mut col = 0u16;
-    for (i, run) in runs.iter().enumerate() {
+    let fields = runs.iter().map(|run| {
         let [offset, flags, fg, bg, underline] = run.as_array().ok_or_else(malformed)?.as_slice()
         else {
             return Err(malformed());
         };
-        let offset = offset
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(malformed)?;
+        let unsigned = |v: &Value| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(malformed)
+        };
+        let signed = |v: &Value| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(malformed)
+        };
+        Ok((
+            unsigned(offset)?,
+            unsigned(flags)?,
+            signed(fg)?,
+            signed(bg)?,
+            signed(underline)?,
+        ))
+    });
+    fill_runs(text, fields, &mut out)?;
+    Ok(out)
+}
+
+pub(crate) fn native_line(
+    line: &mut Line,
+    text: &str,
+    wrapped: bool,
+    runs: impl ExactSizeIterator<Item = crate::native::StyleRun>,
+) {
+    line.text.clear();
+    line.text.push_str(text);
+    line.wrapped = wrapped;
+    line.runs.clear();
+    if runs.len() != 0 {
+        line.runs.reserve(runs.len());
+        // The native producer is trusted, but a mismatch must not unwind
+        // through its FFI callback or leave a partially styled line.
+        if fill_runs(text, runs.map(Ok), &mut line.runs).is_err() {
+            line.runs.clear();
+        }
+    }
+}
+
+fn fill_runs(
+    text: &str,
+    runs: impl Iterator<Item = io::Result<crate::native::StyleRun>>,
+    out: &mut Vec<Run>,
+) -> io::Result<()> {
+    let mut chars = cells(text);
+    let mut byte = 0;
+    let mut col = 0u16;
+    for (i, run) in runs.enumerate() {
+        let (offset, flags, fg, bg, underline) = run?;
+        let offset = offset as usize;
         if offset >= text.len() || !text.is_char_boundary(offset) || (i > 0 && offset <= byte) {
             return Err(malformed());
         }
@@ -181,10 +227,7 @@ fn decode_runs(text: &str, value: Option<&Value>) -> io::Result<Vec<Run>> {
             byte += ch.len_utf8();
             col = col.checked_add(w as u16).ok_or_else(malformed)?;
         }
-        let flags = flags
-            .as_u64()
-            .and_then(|n| u16::try_from(n).ok())
-            .ok_or_else(malformed)?;
+        let flags = u16::try_from(flags).map_err(|_| malformed())?;
         let mut attrs = Attrs(flags & 0x7f);
         attrs.set(crate::render::OVERLINE, flags & 0x80 != 0);
         attrs.set_underline(match flags >> 8 {
@@ -215,7 +258,7 @@ fn decode_runs(text: &str, value: Option<&Value>) -> io::Result<Vec<Run>> {
             out.push(Run { start: col, style });
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 impl Request {

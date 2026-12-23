@@ -1,4 +1,5 @@
 /target/
+/openconsole-cpui/target/
 /artifacts/
 *.rckey
 *.exe
