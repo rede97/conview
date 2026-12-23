@@ -1,5 +1,5 @@
 use cpui::Waker;
-use openconsole_protocol::pipe;
+use openconsole_rs_protocol::pipe;
 use std::fs::File;
 use std::io;
 use std::sync::{Arc, mpsc};

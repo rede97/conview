@@ -1,6 +1,6 @@
 use crate::connection::Connection;
 use cpui::Waker;
-use openconsole_protocol::{client, pipe};
+use openconsole_rs_protocol::{client, pipe};
 use serde_json::Value;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, mpsc};

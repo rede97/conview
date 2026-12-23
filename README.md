@@ -78,7 +78,7 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 
 ## 架构与许可
 
-ConView 源自 ReConsole 的 `reconsole-view` 原型。客户端通过 `openconsole-protocol` 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析 VT、编码按键和鼠标，由 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。它不启动 Winc 编辑器或 `winc-pty` 辅助进程。关闭窗口即可释放客户端显示状态。
+ConView 源自 ReConsole 的 `reconsole-view` 原型。客户端通过 [openconsole-rs-protocol](https://crates.io/crates/openconsole-rs-protocol) 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析 VT、编码按键和鼠标，由 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制。它不启动 Winc 编辑器或 `winc-pty` 辅助进程。关闭窗口即可释放客户端显示状态。
 
 ConView is free software licensed under the **GNU General Public License, version 3 or (at your option) any later version** (`GPL-3.0-or-later`). It is provided without warranty. See [LICENSE](LICENSE).
 

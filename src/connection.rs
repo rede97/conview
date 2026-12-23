@@ -1,4 +1,4 @@
-use openconsole_protocol::{Secret, client, credential, pipe};
+use openconsole_rs_protocol::{Secret, client, credential, pipe};
 use serde_json::{Value, json};
 use std::env;
 use std::ffi::OsString;

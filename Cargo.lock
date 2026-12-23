@@ -537,7 +537,7 @@ name = "conview"
 version = "0.1.0"
 dependencies = [
  "cpui",
- "openconsole-protocol",
+ "openconsole-rs-protocol",
  "serde_json",
  "winc-emoji",
  "winc-pty",
@@ -1676,9 +1676,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openconsole-protocol"
+name = "openconsole-rs-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rede97/openconsole-rs.git?rev=666fd2b46948e9cd70de12c3553a5569bc91df09#666fd2b46948e9cd70de12c3553a5569bc91df09"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2f12e270ffbc9e25cd9a2898e6a4aa135c0f0d98ff2d4f7aef75eed1d75df41"
 dependencies = [
  "getrandom",
  "hmac",

@@ -12,7 +12,7 @@ publish = false
 winc-pty = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
 winc-emoji = { git = "https://github.com/DEEIX-AI/Winc.git", rev = "b16b8282d8cbdbe6b7a2ec3e5e1d893231bf9fdf" }
 cpui = "0.4.3"
-openconsole-protocol = { git = "https://github.com/rede97/openconsole-rs.git", rev = "666fd2b46948e9cd70de12c3553a5569bc91df09" }
+openconsole-rs-protocol = "0.1"
 serde_json = "1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
