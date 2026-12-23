@@ -367,9 +367,27 @@ const BUFFERS: usize = 4;
 const CHUNK: usize = 16 * 1024;
 type Buffer = Box<[u8; CHUNK]>;
 
-struct Remote {
+struct DirectStream {
     host: Arc<Connection>,
-    stream: Arc<File>,
+    file: File,
+}
+
+impl crate::TerminalStream for DirectStream {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        pipe::read(&self.file, buf, u32::MAX)
+    }
+
+    fn input(&self, bytes: &[u8]) -> io::Result<()> {
+        pipe::write_all(&self.file, bytes, 1000)
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
+        self.host.resize(cols, rows)
+    }
+}
+
+struct Remote {
+    stream: Arc<dyn crate::TerminalStream>,
     output: mpsc::Receiver<(Buffer, usize)>,
     recycle: mpsc::SyncSender<Buffer>,
     decoder: Option<Decoder>,
@@ -397,7 +415,22 @@ impl Terminal {
         let history = host.has_scrollback();
         let decoder = (history || host.activity).then(|| Decoder::new(history, host.activity));
         let pages = history.then(|| Pages::new(host.clone(), waker.clone()));
-        let stream = Arc::new(file);
+        Self::from_stream(
+            Arc::new(DirectStream { host, file }),
+            size,
+            waker,
+            decoder,
+            pages,
+        )
+    }
+
+    pub fn from_stream(
+        stream: Arc<dyn crate::TerminalStream>,
+        size: Size,
+        waker: Waker,
+        decoder: Option<Decoder>,
+        pages: Option<Pages>,
+    ) -> io::Result<Self> {
         let reader = stream.clone();
         let (recycle, free) = mpsc::sync_channel::<Buffer>(BUFFERS);
         let (send, output) = mpsc::sync_channel(BUFFERS);
@@ -408,7 +441,7 @@ impl Terminal {
             .name("vt".into())
             .spawn(move || {
                 for mut buf in free {
-                    let Ok(n @ 1..) = pipe::read(&reader, &mut buf[..], u32::MAX) else {
+                    let Ok(n @ 1..) = reader.read(&mut buf[..]) else {
                         break;
                     };
                     if send.send((buf, n)).is_err() {
@@ -420,9 +453,8 @@ impl Terminal {
                 waker.wake();
             })?;
         Ok(Self {
-            screen: Screen::with_history(size, history),
+            screen: Screen::with_history(size, pages.is_some()),
             backend: Backend::Connected(Remote {
-                host,
                 decoder,
                 pages,
                 stream,
@@ -462,7 +494,7 @@ impl Terminal {
 
     pub fn input(&self, bytes: &[u8]) -> io::Result<()> {
         match &self.backend {
-            Backend::Connected(remote) => pipe::write_all(&remote.stream, bytes, 1000),
+            Backend::Connected(remote) => remote.stream.input(bytes),
             Backend::Local { console, .. } => console.input(bytes),
         }
     }
@@ -472,7 +504,7 @@ impl Terminal {
         match &self.backend {
             Backend::Connected(remote) => {
                 if grid_changed {
-                    remote.host.resize(size.cols, size.rows)?;
+                    remote.stream.resize(size.cols, size.rows)?;
                 }
                 self.screen.resize(size);
             }
@@ -565,7 +597,7 @@ impl Terminal {
             // Queries must not wait for the end of a synchronized frame.
             let responses = screen.vt().take_responses();
             if !responses.is_empty() && !screen.closed {
-                pipe::write_all(&remote.stream, &responses, 1000)?;
+                remote.stream.input(&responses)?;
             }
         }
         if let Some(pages) = &mut remote.pages {

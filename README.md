@@ -6,7 +6,7 @@ ConView 是面向长期运行的 Shell、TUI 和 Agent 的单窗口客户端。�
 
 ## 快速开始
 
-运行时需要在同一可信目录放置 `conview.exe` 与 **openconsole-rs 版本的 `OpenConsole.exe`**。系统自带的控制台宿主不支持本项目的 `--persistent` 协议。不要替换 Windows 系统文件。
+独立客户端需要在同一可信目录放置 `conview.exe` 与**支持 `--persistent` 的 `OpenConsole.exe`**。使用 [ReConsole](https://github.com/rede97/ReConsole) 的 `reconsole-tty-windows-x64.zip` 或 `reconsole-tty-windows-arm64.zip`，架构与客户端一致。解压时保留 `LICENSE-Microsoft-Terminal`。不需要安装服务。系统 ConPTY 和新版 openconsole-rs 默认构建的同名文件都不能托管会话，不要替换系统文件。
 
 ```cmd
 conview start work -- cmd.exe /d /q
@@ -22,7 +22,7 @@ conview attach work
 
 ## 从源码构建
 
-Windows x64、Rust stable（MSVC，2024 edition）、Git。构建客户端只需 Rust 工具链和 Windows 链接环境，不编译宿主。首次构建需要从 GitHub 和 crates.io 获取依赖。
+Windows x64 或 ARM64、Rust stable（MSVC，2024 edition）、Git。构建客户端只需 Rust 工具链和 Windows 链接环境，不编译宿主。首次构建需要从 GitHub 和 crates.io 获取依赖。
 
 ```cmd
 git clone https://github.com/rede97/conview.git
@@ -30,22 +30,44 @@ cd conview
 cargo build --release --locked
 ```
 
-产物为 `target\release\conview.exe`。将匹配的 [OpenConsole.exe](https://github.com/rede97/openconsole-rs/releases/latest) 放到同一目录即可。以下为可选的[宿主源码构建](https://github.com/rede97/openconsole-rs#build)步骤，从 ConView 根目录运行；统一回滚需要带 `scrollback:1` 协商支持的新版宿主，早期宿主仍可使用本地回滚。
+产物为 `target\release\conview.exe`。把上述持久宿主放到同目录即可。也可以在 Git Bash 下用本地宿主包生成 `target/dist/conview-windows-x64.zip`（或 ARM64）。脚本不下载宿主；传入可信来源的 ZIP SHA-256，例如同一版本 `SHA256SUMS` 中对应的值。若尚无发布包，可先在 ReConsole 源码根目录运行 `bash packaging/windows/host.sh x64`，然后使用其 `target/dist` 下的本地产物。
+
+```bash
+bash tools/package.sh /path/to/reconsole-tty-windows-x64.zip "$HOST_SHA256"
+```
+
+ReConsole 0.1.0 的独立宿主包使用 openconsole-rs v0.1.0。**要使用彩色历史分页和活动提示，需直连支持这些协商能力的宿主**；旧宿主只提供其原有能力。若要从源码构建，把 `openconsole-rs`（内核）和 `reconsole-openconsole`（持久宿主和 v1 协议）两份工作树与 ConView 并排放置。安装 Windows SDK、目标架构的 MSVC C++ 工具并从 ConView 根目录执行：
 
 ```cmd
-git clone https://github.com/rede97/openconsole-rs.git ..\openconsole-rs
 git -C ..\openconsole-rs submodule update --init --checkout -- terminal
-cargo build --release --locked --manifest-path ..\openconsole-rs\Cargo.toml -p openconsole-rs-host
-copy /Y ..\openconsole-rs\target\release\OpenConsole.exe target\release\
+cargo build --release --locked --manifest-path ..\reconsole-openconsole\Cargo.toml -p openconsole-rs-host --target-dir target\persistent
+copy /Y target\persistent\release\OpenConsole.exe target\release\
+copy /Y ..\openconsole-rs\LICENSE-Microsoft-Terminal target\release\
 cd target\release
 conview start work -- cmd.exe /d /q
 ```
 
 开发检查：`cargo fmt --check`、`cargo test --release --locked`。测试覆盖终端增量帧、主备屏、同步输出、滚动、字形边界、文本选择、输入法和查找。
 
+## 可选：接入 ReConsole SDK 注册会话
+
+`sdk/Cargo.toml` 是隔离的 SDK 构建入口，共用相同窗口、输入和渲染代码。开发版 SDK 源码位于 `..\console_test\crates\reconsole`（ReConsole 检出目录名为 `console_test`），标准客户端和组合版不依赖该路径。SDK 版也需要相邻的持久版 `OpenConsole.exe`。从 ConView 根目录执行：
+
+```cmd
+cargo build --release --locked --manifest-path sdk\Cargo.toml
+copy /Y target\release\OpenConsole.exe sdk\target\release\
+cd sdk\target\release
+conview start work --runtime projects --history 1MiB -- cmd.exe /d
+conview attach work --runtime projects
+```
+
+先关掉第一个窗口再接回。`--runtime NAME` 只访问对应的 SDK 注册空间，不能与 `--namespace` 或 `--key-file` 混用。SDK 保存工作目录、程序和参数并管理凭据，**不要在参数内传入秘密**。`start` 只创建新注册，`attach` 不启动程序。退出程序后需由注册管理方显式调用 `Session::forget` 才能重用名字；关窗只分离。
+
+SDK 0.1 的交互流是原始 VT。`--history` 设置宿主预算，不会让该流提供跨连接的历史分页或活动事件。未指定 `--runtime` 时，SDK 版仍与标准客户端一样直连并协商扩展。标准版或组合版收到 `--runtime` 会报错，不会悄悄改用同名直连会话。
+
 ## 独立图形宿主 openconsole-cpui.exe
 
-这是另一种构建，不替换 `conview.exe`。工作树需要与 `openconsole-rs` 并排，后者包含 `terminal` 子模块和支持 `run_local` 的内核。按宿主要求安装 MSVC C++ 工具和 Windows SDK，从 ConView 根目录构建：
+这是另一种构建，不替换 `conview.exe`。按上节源码构建要求准备 `openconsole-rs` 和 `reconsole-openconsole`。组合版将独立的持久宿主与本地窗口链接到同一份 `openconsole-rs-core`，不依赖外置宿主包即可自托管。从 ConView 根目录构建：
 
 ```cmd
 cargo build --release --locked --manifest-path openconsole-cpui\Cargo.toml
@@ -71,7 +93,7 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 
 第一条命令需要已安装 `omp.exe`，也可以替换为其他程序。两条命令之间先关闭窗口；每个会话同时只允许一个交互连接。
 
-- `start` 创建独立宿主，`attach` 连接已有宿主。每个窗口只接入一个会话。`--namespace` 默认为 `default`，仅用于分组，不是访问凭据。直接创建的会话不会自动注册给 ReConsole 服务。
+- `start` 创建独立宿主，`attach` 连接已有宿主。每个窗口只接入一个会话。`--namespace` 默认为 `default`，仅用于分组，不是访问凭据。默认直连宿主 v1 管道，不创建或读取 ReConsole SDK 的会话注册记录；命名空间和会话名本身不能代替密钥。
 - 默认信任同用户、同登录会话、同完整性级别的本机进程。可选 `--key-file` 使用当前用户的 Windows DPAPI 凭据；创建时指定可信目录中尚不存在的文件，重连时使用原文件。不要提交凭据或通过命令行传明文密钥。能够读取密钥的同用户程序也可能解密它。**终端输入等同于以会话用户身份执行命令。** 不提供远程监听。
 - `--history` 在启动时设置宿主内存预算，默认关闭。新版宿主开启历史后，重连先显示当前屏幕，不等待历史下载。向上滚动或拖动滚动条才按需请求更早的主屏行，包括窗口关闭期间的输出。回看时新输出不会把你拉回底部；被宿主淘汰的历史会提示截断。备用屏不混入主屏回滚。
 - 历史行保留索引色、真彩色、背景、粗体、暗淡、斜体、反色、闪烁、删除线、上划线和彩色下划线。窗口失焦时闪烁文字保持可见。索引色使用当前主题，不恢复自定义调色板或超链接。历史页不重放旧 VT；只提供文本的宿主仍可回看。
@@ -102,4 +124,4 @@ ConView 源自 ReConsole 的 `reconsole-view` 原型。连接模式通过 [openc
 
 ConView is free software licensed under the **GNU General Public License, version 3 or (at your option) any later version** (`GPL-3.0-or-later`). It is provided without warranty. See [LICENSE](LICENSE).
 
-ConView 与 Winc 当前的项目许可一致。当前依赖仍固定在 Apache-2.0 许可的 [Winc v0.1.970](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-pty)，网格、块元素和 Powerline 绘制改编自同一版本的[终端视图](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-app/src/view/terminal)。保留第三方 [NOTICE](NOTICE) 和 [Apache-2.0 许可](LICENSE-Apache-2.0)。宿主是独立项目，不随此仓库分发。
+ConView 与 Winc 当前的项目许可一致。当前依赖仍固定在 Apache-2.0 许可的 [Winc v0.1.970](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-pty)，网格、块元素和 Powerline 绘制改编自同一版本的[终端视图](https://github.com/DEEIX-AI/Winc/tree/v0.1.970/crates/winc-app/src/view/terminal)。保留第三方 [NOTICE](NOTICE) 和 [Apache-2.0 许可](LICENSE-Apache-2.0)。持久宿主由独立项目构建，打包时保留其许可。

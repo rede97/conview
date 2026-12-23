@@ -18,6 +18,7 @@ mod terminal;
 mod text;
 
 use connection::Options;
+pub use connection::{RuntimeConnector, RuntimeRequest, TerminalStream};
 use cpui::{App, AppControl, Appearance, Font, Frame, Rect, Sizing, Ui};
 use render::Layout;
 use std::io::{self, Write};
@@ -31,6 +32,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBo
 pub enum Host {
     Adjacent,
     Embedded,
+    /// Adjacent direct host by default, with an opt-in SDK adapter.
+    WithRuntime(RuntimeConnector),
 }
 
 enum Launch {
@@ -87,10 +90,27 @@ impl View {
             // The actual font and monitor scale are available only in the window.
             let (title, terminal) = match launch {
                 Launch::Connected(options, program) => {
-                    let (host, file) = options.connect(size.cols, size.rows, program)?;
+                    let terminal = if options.registered {
+                        let Host::WithRuntime(connect) = program else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "--runtime requires the ReConsole SDK build of ConView",
+                            ));
+                        };
+                        let stream = connect(options.runtime_request(size.cols, size.rows))?;
+                        Terminal::from_stream(stream, size, ui.waker(), None, None)?
+                    } else {
+                        let (host, file) = options.connect(size.cols, size.rows, program)?;
+                        Terminal::open(file, size, ui.waker(), host)?
+                    };
+                    let prefix = if options.registered {
+                        "ReConsole · "
+                    } else {
+                        ""
+                    };
                     (
-                        format!("{} / {}", options.namespace, options.name),
-                        Terminal::open(file, size, ui.waker(), host)?,
+                        format!("{prefix}{} / {}", options.namespace, options.name),
+                        terminal,
                     )
                 }
                 Launch::Local(surface, console) => (
@@ -313,11 +333,18 @@ pub fn client(host: Host) -> ExitCode {
         .nth(1)
         .is_none_or(|s| s == "--help" || s == "-h")
     {
-        message(connection::HELP, false);
+        if matches!(host, Host::WithRuntime(_)) {
+            message(
+                &format!("{}{}", connection::HELP, connection::RUNTIME_HELP),
+                false,
+            );
+        } else {
+            message(connection::HELP, false);
+        }
         return ExitCode::SUCCESS;
     }
     result(
-        Options::parse()
+        Options::parse(std::env::args_os().skip(1))
             .map_err(Into::into)
             .and_then(|mut options| {
                 let size = options.font_size;

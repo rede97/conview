@@ -9,10 +9,10 @@ publish = false
 [dependencies]
 conview = { path = ".." }
 openconsole-rs-core = { path = "../../openconsole-rs/crates/openconsole-core" }
-openconsole-rs-host = { path = "../../openconsole-rs/crates/openconsole-host" }
+openconsole-rs-host = { path = "../../reconsole-openconsole/crates/openconsole-host" }
 
 [patch.crates-io]
-openconsole-rs-protocol = { path = "../../openconsole-rs/crates/openconsole-protocol" }
+openconsole-rs-protocol = { path = "../../reconsole-openconsole/crates/openconsole-protocol" }
 
 [profile.release]
 opt-level = "s"

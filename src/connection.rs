@@ -24,15 +24,40 @@ conview start NAME [OPTIONS] [--history SIZE] -- PROGRAM [ARGS...]
   --font-size N    Logical pixels, 8 to 36 (default: 16)
   --history SIZE   Host history budget in bytes, KiB or MiB (start only)
 
+Use the adjacent persistent OpenConsole.exe from the ReConsole Windows host
+package, not the standard headless-only ConPTY host.
 Closing the window detaches without terminating the session."#;
+
+const HOST_HINT: &str = "Use the matching reconsole-tty-windows package or the persistent OpenConsole.exe built from reconsole-openconsole.";
+
+pub const RUNTIME_HELP: &str = "\n\n  --runtime NAME   Use a ReConsole SDK registration instead of --namespace and --key-file.\n                   The SDK stores program arguments and cwd. Do not pass secrets.";
+
+pub trait TerminalStream: Send + Sync {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn input(&self, data: &[u8]) -> io::Result<()>;
+    fn resize(&self, cols: u16, rows: u16) -> io::Result<()>;
+}
+
+pub struct RuntimeRequest<'a> {
+    pub namespace: &'a str,
+    pub name: &'a str,
+    /// Empty for attach, otherwise the program followed by its arguments.
+    pub command: &'a [OsString],
+    pub history: usize,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+pub type RuntimeConnector = fn(RuntimeRequest<'_>) -> io::Result<Arc<dyn TerminalStream>>;
 
 pub(crate) struct Options {
     pub name: String,
     pub namespace: String,
     pub fonts: Vec<String>,
     pub font_size: f32,
+    pub registered: bool,
     key_file: Option<PathBuf>,
-    history: Option<OsString>,
+    history: Option<usize>,
     program: Vec<OsString>,
 }
 
@@ -100,8 +125,7 @@ pub fn default_fonts() -> Vec<String> {
 }
 
 impl Options {
-    pub fn parse() -> io::Result<Self> {
-        let mut args = env::args_os().skip(1);
+    pub fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let start = match args.next().as_deref().and_then(|arg| arg.to_str()) {
             Some("start") => true,
             Some("attach") => false,
@@ -113,6 +137,7 @@ impl Options {
             .filter(|name| pipe::valid_name(name) && !name.starts_with("--"))
             .ok_or_else(|| invalid("expected a session name"))?;
         let mut namespace = None;
+        let mut registered = false;
         let mut key_file = None;
         let mut fonts = None;
         let mut font_size = None;
@@ -133,7 +158,8 @@ impl Options {
                     .ok_or_else(|| invalid("expected Unicode text"))
             };
             match flag.to_str() {
-                Some("--namespace") if namespace.is_none() => {
+                Some("--namespace" | "--runtime") if namespace.is_none() => {
+                    registered = flag == "--runtime";
                     namespace = Some(
                         value
                             .into_string()
@@ -151,11 +177,15 @@ impl Options {
                     font_size = Some(size);
                 }
                 Some("--history") if start && history.is_none() => {
-                    pipe::history_bytes(text()?)?;
-                    history = Some(value);
+                    history = Some(pipe::history_bytes(text()?)?);
                 }
                 _ => return Err(invalid(HELP)),
             }
+        }
+        if registered && key_file.is_some() {
+            return Err(invalid(
+                "--runtime manages credentials; do not pass --key-file",
+            ));
         }
         if start && program.first().is_none_or(|arg| arg.is_empty()) {
             return Err(invalid("start requires -- PROGRAM [ARGS...]"));
@@ -163,12 +193,24 @@ impl Options {
         Ok(Self {
             name,
             namespace: namespace.unwrap_or_else(|| pipe::DEFAULT_NAMESPACE.to_owned()),
+            registered,
             fonts: fonts.unwrap_or_else(default_fonts),
             font_size: font_size.unwrap_or(16.0),
             key_file,
             history,
             program,
         })
+    }
+
+    pub fn runtime_request(&self, cols: u16, rows: u16) -> RuntimeRequest<'_> {
+        RuntimeRequest {
+            namespace: &self.namespace,
+            name: &self.name,
+            command: &self.program,
+            history: self.history.unwrap_or(0),
+            cols,
+            rows,
+        }
     }
 
     fn load_key(&self, scope: &pipe::Namespace) -> io::Result<Option<Secret>> {
@@ -203,7 +245,7 @@ impl Options {
 
     fn launch(&self, cols: u16, rows: u16, program: crate::Host) -> io::Result<Child> {
         let mut image = env::current_exe()?;
-        if matches!(program, crate::Host::Adjacent) {
+        if !matches!(program, crate::Host::Embedded) {
             image.set_file_name("OpenConsole.exe");
         }
         let mut host = Command::new(image);
@@ -215,8 +257,8 @@ impl Options {
             // The host generates the secret and exclusively creates its DPAPI file.
             host.arg("--key-file").arg(path);
         }
-        if let Some(size) = &self.history {
-            host.arg("--history").arg(size);
+        if let Some(size) = self.history {
+            host.arg("--history").arg(size.to_string());
         }
         host.arg("--width")
             .arg(cols.to_string())
@@ -229,6 +271,16 @@ impl Options {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
+            .map_err(|err| {
+                if !matches!(program, crate::Host::Embedded) && err.kind() == ErrorKind::NotFound {
+                    io::Error::new(
+                        err.kind(),
+                        format!("OpenConsole.exe not found. {HOST_HINT}"),
+                    )
+                } else {
+                    err
+                }
+            })
     }
 
     fn attach(
@@ -244,6 +296,14 @@ impl Options {
         loop {
             if let Some(child) = child.as_deref_mut() {
                 if let Some(status) = child.try_wait()? {
+                    if status.code() == Some(87) {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!(
+                                "OpenConsole rejected --persistent or its arguments (87). {HOST_HINT}"
+                            ),
+                        ));
+                    }
                     return Err(io::Error::other(format!("OpenConsole exited: {status}")));
                 }
                 if Instant::now() >= deadline {
@@ -351,6 +411,35 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_names_cannot_override_credentials_or_direct_namespaces() {
+        let parse = |args: &str| Options::parse(args.split_whitespace().map(OsString::from));
+        for conflict in [
+            "attach a --runtime r --namespace n",
+            "attach a --namespace n --runtime r",
+            "attach a --key-file x --runtime r",
+            "attach a --runtime r --key-file x",
+            "attach a --runtime r --runtime s",
+        ] {
+            assert!(parse(conflict).is_err(), "{conflict}");
+        }
+        let options =
+            parse("start a --runtime r --history 1MiB -- cmd.exe --runtime child").unwrap();
+        assert!(options.registered);
+        let request = options.runtime_request(80, 25);
+        assert_eq!(request.namespace, "r");
+        assert_eq!(request.history, 1 << 20);
+        assert_eq!(
+            request.command,
+            ["cmd.exe", "--runtime", "child"].map(OsString::from)
+        );
+        assert!(
+            !parse("start a -- cmd.exe --runtime child")
+                .unwrap()
+                .registered
+        );
+    }
 
     #[test]
     fn only_absent_scrollback_selects_raw_vt() {
