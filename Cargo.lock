@@ -537,8 +537,7 @@ name = "conview"
 version = "0.1.0"
 dependencies = [
  "cpui",
- "openconsole-rs-protocol",
- "serde_json",
+ "reconsole",
  "winc-emoji",
  "winc-pty",
  "windows",
@@ -1676,20 +1675,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "openconsole-rs-protocol"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2f12e270ffbc9e25cd9a2898e6a4aa135c0f0d98ff2d4f7aef75eed1d75df41"
-dependencies = [
- "getrandom",
- "hmac",
- "serde_json",
- "sha2",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1907,6 +1892,59 @@ dependencies = [
  "once_cell",
  "smallvec",
  "yoke",
+]
+
+[[package]]
+name = "reconsole"
+version = "0.1.0"
+dependencies = [
+ "reconsole-tty",
+ "reconsole-tty-unix",
+ "reconsole-tty-windows",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "reconsole-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "reconsole-tty",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "reconsole-tty"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "reconsole-tty-unix"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "reconsole-tty",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "reconsole-tty-windows"
+version = "0.1.0"
+dependencies = [
+ "reconsole-platform-windows",
+ "reconsole-tty",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

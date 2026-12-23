@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A single in-process console. The producer calls scroll/row/present under
 //! the console lock; rendering and console input happen outside both locks.
-use crate::{activity::Activity, pages, scrollback::LIMIT};
+use crate::{activity, pages, scrollback::LIMIT};
 use cpui::Waker;
+pub use reconsole::{Activity, ActivityKind, StyleRun};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Mutex, OnceLock};
@@ -40,9 +41,6 @@ pub(crate) struct Frame {
     pub cleared: bool,
     pub alert: bool,
 }
-
-/// Byte offset, attribute bits, foreground, background and underline color.
-pub type StyleRun = (u32, u32, i32, i32, i32);
 
 impl Surface {
     pub(crate) fn bind(&self, wake: Waker) {
@@ -87,18 +85,7 @@ impl Surface {
 
     /// Replace any unpainted grid, but retain the scrolls of every completed
     /// frame. Never expose the next batch of rows before its commit.
-    pub fn present(
-        &self,
-        cols: u16,
-        rows: u16,
-        cursor: Cursor,
-        modes: Modes,
-        kind: u8,
-        percent: u8,
-    ) {
-        let Ok((activity, _)) = Activity::decode([kind, percent, 0, 0]) else {
-            return;
-        };
+    pub fn present(&self, cols: u16, rows: u16, cursor: Cursor, modes: Modes, activity: Activity) {
         let mut q = self.queue.lock().unwrap();
         let Queue {
             drawing,
@@ -121,7 +108,7 @@ impl Surface {
         history.append(pending);
         let alert = frame
             .as_ref()
-            .is_some_and(|old| old.alert || activity.alert(old.activity, false));
+            .is_some_and(|old| old.alert || activity::alert(activity, old.activity, false));
         let wake = frame
             .replace(Frame {
                 cols,
@@ -160,7 +147,7 @@ mod tests {
         let surface = Surface::default();
         let mut grid = Vec::new();
         let mut history = VecDeque::new();
-        let present = || surface.present(8, 1, Cursor::default(), Modes::default(), 0, 0);
+        let present = || surface.present(8, 1, Cursor::default(), Modes::default(), activity::IDLE);
         surface.scroll("old", false, std::iter::empty());
         present();
         surface.clear_scrollback();
@@ -187,7 +174,16 @@ mod tests {
         for text in ["one", "two"] {
             surface.scroll(text, false, std::iter::empty());
             surface.row(0, text, false, std::iter::empty());
-            surface.present(8, 1, Cursor::default(), Modes::default(), 1, 42);
+            surface.present(
+                8,
+                1,
+                Cursor::default(),
+                Modes::default(),
+                Activity {
+                    kind: ActivityKind::Progress,
+                    value: 42,
+                },
+            );
         }
         surface.scroll("late", false, std::iter::empty());
         surface.row(0, "incomplete", false, std::iter::empty());

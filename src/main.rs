@@ -2,5 +2,5 @@
 #![windows_subsystem = "windows"]
 
 fn main() -> std::process::ExitCode {
-    conview::client(conview::Host::Adjacent)
+    conview::client(conview::DirectHost::Adjacent)
 }

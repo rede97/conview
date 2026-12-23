@@ -59,7 +59,13 @@ impl native::Console for Input {
 fn styles(runs: &[StyleRun]) -> impl ExactSizeIterator<Item = native::StyleRun> {
     runs.iter().map(|r| {
         let s = r.style;
-        (r.offset, s.flags, s.fg, s.bg, s.underline)
+        native::StyleRun {
+            offset: r.offset,
+            flags: s.flags,
+            foreground: s.fg,
+            background: s.bg,
+            underline: s.underline,
+        }
     })
 }
 
@@ -109,13 +115,26 @@ impl Display for Desktop {
         {
             modes.set(flag, frame.modes & (1 << bit) != 0);
         }
+        use native::ActivityKind;
+        let kind = match frame.activity {
+            core::Activity::Idle => ActivityKind::Idle,
+            core::Activity::Progress => ActivityKind::Progress,
+            core::Activity::Error => ActivityKind::Error,
+            core::Activity::Indeterminate => ActivityKind::Busy,
+            core::Activity::Paused => ActivityKind::Paused,
+            core::Activity::Succeeded => ActivityKind::Success,
+            core::Activity::Failed => ActivityKind::Failure,
+            core::Activity::Finished => ActivityKind::Finished,
+        };
         self.0.present(
             frame.cols,
             frame.rows,
             cursor,
             modes,
-            frame.activity as u8,
-            frame.percent,
+            native::Activity {
+                kind,
+                value: frame.percent,
+            },
         );
     }
 }
@@ -123,10 +142,10 @@ impl Display for Desktop {
 fn main() -> ExitCode {
     match mode(std::env::args_os().skip(1)) {
         Mode::Host => openconsole_rs_host::run(),
-        Mode::Client => conview::client(conview::Host::Embedded),
+        Mode::Client => conview::client(conview::DirectHost::Embedded),
         Mode::Help => {
             conview::show_help(
-                "openconsole-cpui [--width W] [--height H] [--] [PROGRAM [ARGS...]]\nopenconsole-cpui --headless [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui --persistent NAME [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui start NAME [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui attach NAME [OPTIONS]\n\nWithout a command, start cmd.exe. Closing a local window ends its console. Named sessions detach instead. Use -- before a program named start or attach.",
+                "openconsole-cpui [--width W] [--height H] [--] [PROGRAM [ARGS...]]\nopenconsole-cpui --headless [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui --persistent NAME [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui start NAME [OPTIONS] -- PROGRAM [ARGS...]\nopenconsole-cpui attach NAME [OPTIONS]\n\nWithout a command, start cmd.exe. Closing a local window ends its console. Named sessions detach instead. Use -- before a program named start or attach.\n\nDirect: --namespace NS [--key-file PATH] (self-hosted).\nRegistered: --runtime NAME (adjacent persistent OpenConsole.exe, arguments stored by SDK).",
             );
             ExitCode::SUCCESS
         }

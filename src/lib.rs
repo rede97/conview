@@ -18,8 +18,8 @@ mod terminal;
 mod text;
 
 use connection::Options;
-pub use connection::{RuntimeConnector, RuntimeRequest, TerminalStream};
 use cpui::{App, AppControl, Appearance, Font, Frame, Rect, Sizing, Ui};
+pub use reconsole::windows::DirectHost;
 use render::Layout;
 use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
@@ -28,16 +28,8 @@ use terminal::Terminal;
 use winc_pty::{input as vt, protocol::Modes};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-#[derive(Clone, Copy)]
-pub enum Host {
-    Adjacent,
-    Embedded,
-    /// Adjacent direct host by default, with an opt-in SDK adapter.
-    WithRuntime(RuntimeConnector),
-}
-
 enum Launch {
-    Connected(Options, Host),
+    Connected(Options, DirectHost),
     Local(&'static native::Surface, &'static dyn native::Console),
 }
 
@@ -55,7 +47,7 @@ struct Session {
     layout: Layout,
     focused: bool,
     blink_hidden: bool,
-    activity: activity::Activity,
+    activity: reconsole::Activity,
     taskbar: taskbar::Taskbar,
     title_dirty: bool,
     controls: controls::Controls,
@@ -90,19 +82,8 @@ impl View {
             // The actual font and monitor scale are available only in the window.
             let (title, terminal) = match launch {
                 Launch::Connected(options, program) => {
-                    let terminal = if options.registered {
-                        let Host::WithRuntime(connect) = program else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                "--runtime requires the ReConsole SDK build of ConView",
-                            ));
-                        };
-                        let stream = connect(options.runtime_request(size.cols, size.rows))?;
-                        Terminal::from_stream(stream, size, ui.waker(), None, None)?
-                    } else {
-                        let (host, file) = options.connect(size.cols, size.rows, program)?;
-                        Terminal::open(file, size, ui.waker(), host)?
-                    };
+                    let view = options.connect(size.cols, size.rows, program)?;
+                    let terminal = Terminal::open(view, size, ui.waker())?;
                     let prefix = if options.registered {
                         "ReConsole · "
                     } else {
@@ -125,7 +106,7 @@ impl View {
                 layout,
                 focused: ui.window_focused(),
                 blink_hidden: false,
-                activity: activity::Activity::default(),
+                activity: activity::IDLE,
                 taskbar: taskbar::Taskbar::default(),
                 title_dirty: true,
                 controls: controls::Controls::default(),
@@ -219,7 +200,10 @@ impl View {
             let separator = if status.is_some() { "    ·    " } else { "" };
             ui.set_title(format_args!(
                 "{}{}    ·    {} × {}{separator}{suffix}    —    ConView",
-                s.activity, s.title, size.cols, size.rows
+                activity::Label(s.activity),
+                s.title,
+                size.cols,
+                size.rows
             ));
         }
         if screen.revision != revision {
@@ -267,7 +251,7 @@ impl App for View {
                 s.blink_hidden,
                 &s.controls,
             );
-            s.activity.paint(frame, rect);
+            activity::paint(s.activity, frame, rect);
         }
     }
 }
@@ -328,19 +312,12 @@ pub fn desktop(
     ))
 }
 
-pub fn client(host: Host) -> ExitCode {
+pub fn client(host: DirectHost) -> ExitCode {
     if std::env::args_os()
         .nth(1)
         .is_none_or(|s| s == "--help" || s == "-h")
     {
-        if matches!(host, Host::WithRuntime(_)) {
-            message(
-                &format!("{}{}", connection::HELP, connection::RUNTIME_HELP),
-                false,
-            );
-        } else {
-            message(connection::HELP, false);
-        }
+        message(connection::HELP, false);
         return ExitCode::SUCCESS;
     }
     result(

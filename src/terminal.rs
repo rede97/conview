@@ -1,18 +1,12 @@
 use cpui::Waker;
-use openconsole_rs_protocol::pipe;
-use std::fs::File;
+use reconsole::{Activity, Boundary, Output, OutputDecoder, View};
 use std::io;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use winc_pty::protocol::{Cursor, Modes, Size};
 use winc_pty::{Event, Line};
 
-use crate::{
-    connection::Connection,
-    pages::Pages,
-    render::THEME,
-    scrollback::{Archive, Boundary, Decoder, Record},
-};
+use crate::{activity, pages::Pages, render::THEME, scrollback::Archive};
 
 const SCROLLBACK: usize = 128;
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
@@ -305,7 +299,12 @@ impl Screen {
         }
     }
 
-    fn commit(&mut self, mark: Boundary) {
+    fn commit(&mut self, mark: Boundary) -> io::Result<()> {
+        // The scrollbar uses signed offsets; reserve space for the live grid
+        // even if the next resize grows it to the maximum 300 rows.
+        if mark.next > u64::MAX - 300 || mark.next - mark.first > i32::MAX as u64 - 300 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         self.advance(mark);
         if !self.vt().syncing() {
             self.publish();
@@ -313,6 +312,7 @@ impl Screen {
             self.deadline
                 .get_or_insert_with(|| Instant::now() + SYNC_TIMEOUT);
         }
+        Ok(())
     }
 
     fn publish(&mut self) {
@@ -367,30 +367,11 @@ const BUFFERS: usize = 4;
 const CHUNK: usize = 16 * 1024;
 type Buffer = Box<[u8; CHUNK]>;
 
-struct DirectStream {
-    host: Arc<Connection>,
-    file: File,
-}
-
-impl crate::TerminalStream for DirectStream {
-    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        pipe::read(&self.file, buf, u32::MAX)
-    }
-
-    fn input(&self, bytes: &[u8]) -> io::Result<()> {
-        pipe::write_all(&self.file, bytes, 1000)
-    }
-
-    fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        self.host.resize(cols, rows)
-    }
-}
-
 struct Remote {
-    stream: Arc<dyn crate::TerminalStream>,
-    output: mpsc::Receiver<(Buffer, usize)>,
+    stream: Arc<View>,
+    output: mpsc::Receiver<io::Result<(Buffer, usize)>>,
     recycle: mpsc::SyncSender<Buffer>,
-    decoder: Option<Decoder>,
+    decoder: OutputDecoder,
     pages: Option<Pages>,
 }
 
@@ -406,31 +387,18 @@ enum Backend {
 pub struct Terminal {
     pub screen: Screen,
     backend: Backend,
-    pub activity: crate::activity::Activity,
+    pub activity: Activity,
     pub notify: bool,
 }
 
 impl Terminal {
-    pub fn open(file: File, size: Size, waker: Waker, host: Arc<Connection>) -> io::Result<Self> {
-        let history = host.has_scrollback();
-        let decoder = (history || host.activity).then(|| Decoder::new(history, host.activity));
-        let pages = history.then(|| Pages::new(host.clone(), waker.clone()));
-        Self::from_stream(
-            Arc::new(DirectStream { host, file }),
-            size,
-            waker,
-            decoder,
-            pages,
-        )
-    }
-
-    pub fn from_stream(
-        stream: Arc<dyn crate::TerminalStream>,
-        size: Size,
-        waker: Waker,
-        decoder: Option<Decoder>,
-        pages: Option<Pages>,
-    ) -> io::Result<Self> {
+    pub fn open(view: View, size: Size, waker: Waker) -> io::Result<Self> {
+        let stream = Arc::new(view);
+        let decoder = stream.decoder();
+        let pages = stream
+            .capabilities()
+            .session_id()
+            .map(|_| Pages::new(stream.clone(), waker.clone()));
         let reader = stream.clone();
         let (recycle, free) = mpsc::sync_channel::<Buffer>(BUFFERS);
         let (send, output) = mpsc::sync_channel(BUFFERS);
@@ -441,10 +409,15 @@ impl Terminal {
             .name("vt".into())
             .spawn(move || {
                 for mut buf in free {
-                    let Ok(n @ 1..) = reader.read(&mut buf[..]) else {
-                        break;
+                    let n = match reader.read_chunk(&mut buf[..], u32::MAX) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(err) => {
+                            let _ = send.send(Err(err));
+                            break;
+                        }
                     };
-                    if send.send((buf, n)).is_err() {
+                    if send.send(Ok((buf, n))).is_err() {
                         return;
                     }
                     waker.wake();
@@ -461,7 +434,7 @@ impl Terminal {
                 output,
                 recycle,
             }),
-            activity: crate::activity::Activity::default(),
+            activity: activity::IDLE,
             notify: false,
         })
     }
@@ -479,7 +452,7 @@ impl Terminal {
                 console,
                 scroll: Default::default(),
             },
-            activity: Default::default(),
+            activity: activity::IDLE,
             notify: false,
         }
     }
@@ -526,7 +499,8 @@ impl Terminal {
                 surface, scroll, ..
             } => {
                 if let Some(frame) = surface.take(&mut screen.lines, scroll) {
-                    self.notify |= frame.alert || frame.activity.alert(self.activity, false);
+                    self.notify |=
+                        frame.alert || activity::alert(frame.activity, self.activity, false);
                     self.activity = frame.activity;
                     let switched =
                         screen.modes.has(Modes::ALT_SCREEN) != frame.modes.has(Modes::ALT_SCREEN);
@@ -557,24 +531,29 @@ impl Terminal {
         let mut received = false;
         for _ in 0..BUFFERS {
             match remote.output.try_recv() {
-                Ok((buf, n)) => {
-                    if let Some(decoder) = &mut remote.decoder {
-                        decoder.feed(&buf[..n], |record| match record {
-                            Record::Bytes(data) => screen.feed(data),
-                            Record::Commit(mark) => screen.commit(mark),
-                            Record::Activity(state, initial) => {
-                                self.notify |= state.alert(self.activity, initial);
+                Ok(result) => {
+                    let (buf, n) = result?;
+                    let mut result = Ok(());
+                    remote.decoder.feed(&buf[..n], |record| {
+                        if result.is_err() {
+                            return;
+                        }
+                        match record {
+                            Output::Bytes(data) => screen.feed(data),
+                            Output::Commit(mark) => result = screen.commit(mark),
+                            Output::Activity(state, initial) => {
+                                self.notify |= activity::alert(state, self.activity, initial);
                                 self.activity = state;
                             }
-                        })?;
-                    } else {
-                        screen.feed(&buf[..n]);
-                    }
+                        }
+                    })?;
+                    result?;
                     let _ = remote.recycle.send(buf);
                     received = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    remote.decoder.finish()?;
                     screen.closed = true;
                     break;
                 }
@@ -717,6 +696,23 @@ mod tests {
     }
 
     #[test]
+    fn impossible_scroll_ranges_do_not_move_the_viewport() {
+        let mut screen = Screen::with_history(size(3), true);
+        for (first, next) in [(0, i32::MAX as u64), (u64::MAX - 1, u64::MAX)] {
+            let mark = Boundary {
+                first,
+                next,
+                ..Boundary::default()
+            };
+            assert_eq!(
+                screen.commit(mark).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(screen.range(), 0..3);
+        }
+    }
+
+    #[test]
     fn host_cutoff_connects_old_lines_to_the_grid_once_and_keeps_reader_anchored() {
         use crate::{
             pages::Page,
@@ -730,7 +726,7 @@ mod tests {
             next: 500,
         };
         screen.feed(b"507\r\n508\r\n509");
-        screen.commit(mark);
+        screen.commit(mark).unwrap();
         let a = screen.archive.as_ref().unwrap();
         assert_eq!(a.request(screen.visible_history()), None);
         screen.scroll(2);
@@ -740,20 +736,23 @@ mod tests {
         a.pending = Some((0, 500, 10));
         // While the page is in flight, another row scrolls into history.
         screen.feed(b"\r\n510");
-        screen.commit(Boundary {
-            sequence: 11,
-            next: 501,
-            ..mark
-        });
+        screen
+            .commit(Boundary {
+                sequence: 11,
+                next: 501,
+                ..mark
+            })
+            .unwrap();
         assert_eq!(screen.top(), 498);
         let visible = screen.visible_history();
         let a = screen.archive.as_mut().unwrap();
         a.accept(
             Ok(Page {
-                generation: 0,
-                sequence: 11,
-                oldest_line_id: 0,
-                next_line_id: 501,
+                boundary: Boundary {
+                    sequence: 11,
+                    next: 501,
+                    ..mark
+                },
                 lines: vec![
                     (
                         498,
@@ -777,10 +776,11 @@ mod tests {
         a.pending = Some((0, 501, 11));
         a.accept(
             Ok(Page {
-                generation: 0,
-                sequence: 11,
-                oldest_line_id: 0,
-                next_line_id: 501,
+                boundary: Boundary {
+                    sequence: 11,
+                    next: 501,
+                    ..mark
+                },
                 lines: vec![(
                     500,
                     Line {
@@ -801,24 +801,28 @@ mod tests {
         assert_eq!(text::find(&screen, "507")[0].start.row, 500);
         screen.resize(size(4));
         assert_eq!(screen.line(0).text, "505");
-        screen.commit(Boundary {
-            sequence: 12,
-            first: 500,
-            next: 501,
-            ..mark
-        });
+        screen
+            .commit(Boundary {
+                sequence: 12,
+                first: 500,
+                next: 501,
+                ..mark
+            })
+            .unwrap();
         assert_eq!(screen.top(), 500);
         assert!(screen.history_status().is_some());
         assert_eq!(screen.line(0).text, "507");
         screen.bottom();
         assert_eq!(screen.offset, 0);
         screen.feed(b"\x1b[?1049h\x1b[Halt");
-        screen.commit(Boundary {
-            sequence: 13,
-            first: 500,
-            next: 501,
-            ..mark
-        });
+        screen
+            .commit(Boundary {
+                sequence: 13,
+                first: 500,
+                next: 501,
+                ..mark
+            })
+            .unwrap();
         screen.scroll(3);
         assert_eq!(screen.offset, 0);
         assert!(text::find(&screen, "507").is_empty());

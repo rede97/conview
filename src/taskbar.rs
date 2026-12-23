@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 ConView contributors
 
-use crate::activity::{Activity, Kind};
 use cpui::Ui;
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use reconsole::{Activity, ActivityKind as Kind};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};

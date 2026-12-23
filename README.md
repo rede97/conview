@@ -1,6 +1,6 @@
 # ConView
 
-A lightweight, CPU-rendered Windows terminal for persistent [OpenConsole](https://github.com/rede97/openconsole-rs) sessions. Close the window, leave the process running, and attach again when you need it.
+A CPU-rendered Windows terminal using the [ReConsole SDK](https://github.com/rede97/ReConsole) for direct and registered sessions. Close the window, leave the process running, and attach again when you need it.
 
 ConView 是面向长期运行的 Shell、TUI 和 Agent 的单窗口客户端。关闭窗口只断开连接，宿主继续维护当前屏幕和应用进程。重新接入不会重启命令。无需 WebView、`conpty.dll`、常驻图形界面或 [ReConsole](https://github.com/rede97/ReConsole) 服务。
 
@@ -22,9 +22,12 @@ conview attach work
 
 ## 从源码构建
 
-Windows x64 或 ARM64、Rust stable（MSVC，2024 edition）、Git。构建客户端只需 Rust 工具链和 Windows 链接环境，不编译宿主。首次构建需要从 GitHub 和 crates.io 获取依赖。
+Windows x64 或 ARM64、Rust stable（MSVC，2024 edition）、Git。构建普通客户端只需 Rust 工具链和 Windows 链接环境，不编译宿主。首次构建需要从 GitHub 和 crates.io 获取依赖。
+
+两种程序都使用同一份 ReConsole SDK。开发版通过相对路径 `..\console_test\crates\reconsole` 引用 `reconsole` 0.1.0。请将含 `View` 和 Windows 直连接口的 ReConsole 源码检出到与 `conview` 并排的 `console_test` 目录，不需要编译 ReConsole 服务。
 
 ```cmd
+git clone https://github.com/rede97/ReConsole.git console_test
 git clone https://github.com/rede97/conview.git
 cd conview
 cargo build --release --locked
@@ -36,7 +39,7 @@ cargo build --release --locked
 bash tools/package.sh /path/to/reconsole-tty-windows-x64.zip "$HOST_SHA256"
 ```
 
-ReConsole 0.1.0 的独立宿主包使用 openconsole-rs v0.1.0。**要使用彩色历史分页和活动提示，需直连支持这些协商能力的宿主**；旧宿主只提供其原有能力。若要从源码构建，把 `openconsole-rs`（内核）和 `reconsole-openconsole`（持久宿主和 v1 协议）两份工作树与 ConView 并排放置。安装 Windows SDK、目标架构的 MSVC C++ 工具并从 ConView 根目录执行：
+ReConsole 当前独立宿主包使用 openconsole-rs v0.1.0，只提供原始 VT。**彩色历史分页和活动提示取决于宿主协商结果**，两项可以单独启用。如果要从源码构建支持这些能力的宿主，把 `openconsole-rs`（内核）和 `reconsole-openconsole`（持久宿主）两份工作树与 ConView 并排放置。安装 Windows SDK、目标架构的 MSVC C++ 工具并从 ConView 根目录执行：
 
 ```cmd
 git -C ..\openconsole-rs submodule update --init --checkout -- terminal
@@ -49,21 +52,19 @@ conview start work -- cmd.exe /d /q
 
 开发检查：`cargo fmt --check`、`cargo test --release --locked`。测试覆盖终端增量帧、主备屏、同步输出、滚动、字形边界、文本选择、输入法和查找。
 
-## 可选：接入 ReConsole SDK 注册会话
+## 可选：接入 ReConsole 注册会话
 
-`sdk/Cargo.toml` 是隔离的 SDK 构建入口，共用相同窗口、输入和渲染代码。开发版 SDK 源码位于 `..\console_test\crates\reconsole`（ReConsole 检出目录名为 `console_test`），标准客户端和组合版不依赖该路径。SDK 版也需要相邻的持久版 `OpenConsole.exe`。从 ConView 根目录执行：
+`conview.exe` 和 `openconsole-cpui.exe` 均支持 `--runtime`，无需另行构建。注册会话由 SDK 管理，使用与客户端同目录的持久版 `OpenConsole.exe`：
 
 ```cmd
-cargo build --release --locked --manifest-path sdk\Cargo.toml
-copy /Y target\release\OpenConsole.exe sdk\target\release\
-cd sdk\target\release
+cd target\release
 conview start work --runtime projects --history 1MiB -- cmd.exe /d
 conview attach work --runtime projects
 ```
 
 先关掉第一个窗口再接回。`--runtime NAME` 只访问对应的 SDK 注册空间，不能与 `--namespace` 或 `--key-file` 混用。SDK 保存工作目录、程序和参数并管理凭据，**不要在参数内传入秘密**。`start` 只创建新注册，`attach` 不启动程序。退出程序后需由注册管理方显式调用 `Session::forget` 才能重用名字；关窗只分离。
 
-SDK 0.1 的交互流是原始 VT。`--history` 设置宿主预算，不会让该流提供跨连接的历史分页或活动事件。未指定 `--runtime` 时，SDK 版仍与标准客户端一样直连并协商扩展。标准版或组合版收到 `--runtime` 会报错，不会悄悄改用同名直连会话。
+注册和直连会话都通过 SDK 协商回滚和活动提示。指定 `--runtime` 后，如果注册不存在或认证失败，不会改连同名直连会话，也不会自动创建新程序。
 
 ## 独立图形宿主 openconsole-cpui.exe
 
@@ -80,7 +81,8 @@ openconsole-cpui attach work
 ```
 
 - 直接启动：无参数默认 `cmd.exe`，支持隐式命令或 `-- PROGRAM ...`。本机 ConDrv 与 CPUI 窗口在同一进程，直接读取原生单元格、样式和光标，不启动第二个宿主，不解析第二份 VT。关窗关闭该控制台，`Ctrl+]` 发送给应用。`--` 也可消除名为 `start`、`attach` 的程序与子命令的歧义。
-- 托管：`start` 用自身的 `--persistent` 模式创建独立后台进程；`attach` 也可连接同目录既有的 `OpenConsole.exe`。两者共享 ConView 的命名空间、凭据、回滚、字体、选择、查找和任务栏提示。只要使用组合版启动和连接，就不依赖其他程序文件。关窗或 `Ctrl+]` 仅分离。旧版 SDK 仅信任名为 `OpenConsole.exe` 的宿主，连接组合版托管的会话请使用组合版或新版 SDK。
+- 直连：默认 `start` 用自身的 `--persistent` 模式创建独立后台进程；`attach` 也可连接同目录既有的持久版 `OpenConsole.exe`。仅使用组合版自托管时无需外置宿主。接回自托管会话请使用同一目录的 `openconsole-cpui.exe`。关窗或 `Ctrl+]` 仅分离。
+- 注册：`--runtime NAME` 与普通客户端一样使用相邻的持久版 `OpenConsole.exe`，不会将组合版自身作为注册宿主。
 - 无头：`--persistent NAME ... -- PROGRAM` 直接托管，`--headless` 走原有 ConPTY 入口，均不创建 CPUI 窗口。微软 `conpty.dll` 固定启动同目录 `OpenConsole.exe`，要验证组合版可在**独立应用目录**将其复制为此文件名；不要替换系统文件。`-ForceV1` 和 `-Embedding` 不提供旧版控制台或系统 COM 接管。
 - 发布组合版时一并保留本仓库许可、NOTICE 及 openconsole-rs 的 `LICENSE-Microsoft-Terminal`。
 
@@ -120,7 +122,7 @@ conview attach coding --namespace dev --key-file "%LOCALAPPDATA%\coding.rckey" -
 
 ## 架构与许可
 
-ConView 源自 ReConsole 的 `reconsole-view` 原型。连接模式通过 [openconsole-rs-protocol](https://crates.io/crates/openconsole-rs-protocol) 直连本机命名管道，在窗口进程中由 [Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析宿主发送的 VT；组合版本地模式直接使用原生屏幕。两者共享输入编码、文字处理和 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制代码，不启动 Winc 编辑器或 `winc-pty` 辅助进程。
+ConView 源自 ReConsole 的 `reconsole-view` 原型。连接模式使用 `reconsole::View` 处理会话控制、认证、输出分帧和历史页读取，窗口把已验证的样式转换为显示列并缓存可见行。[Winc](https://github.com/DEEIX-AI/Winc) 的终端库解析宿主发送的 VT；组合版本地模式直接使用原生屏幕。两者共享输入编码、文字处理和 [CPUI](https://github.com/DEEIX-AI/cpui) 绘制代码，不启动 Winc 编辑器或 `winc-pty` 辅助进程。
 
 ConView is free software licensed under the **GNU General Public License, version 3 or (at your option) any later version** (`GPL-3.0-or-later`). It is provided without warranty. See [LICENSE](LICENSE).
 
